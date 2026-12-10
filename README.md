@@ -9,6 +9,7 @@ credits, and month-to-date API spend, in one row of chips.
 | **Nous** | your signed-in Nous Portal account, through Hermes | total usable credits (subscription + top-up), plan windows on usage-window plans, a red dot when paid access is paused |
 | **ChatGPT / Codex**, one per account | every `openai-codex` account in Hermes's credential pool | plan windows % used (5-hour, weekly; a Free plan's 30-day window shows as monthly) and reset times |
 | **Claude**, one per account | every `anthropic` account in Hermes's credential pool | 5-hour session and weekly % used, reset times |
+| **Claude Code**, one per login | the `claude-subscription-directsdk-experimental` provider plugin: each pooled login, or with no pool the one login its `claude_config_dir` setting selects (for example a Team seat) | 5-hour session and weekly % used, reset times |
 | **API spend**, one per key | an optional Anthropic and/or OpenAI **Admin** key | month-to-date spend (the month in UTC; daily data, can lag a few hours) |
 
 Hover a chip for details; click it to refresh (at most once every 30 seconds; the backend enforces
@@ -45,6 +46,11 @@ Everything lives under **Settings → Plugins → Plan Usage** (the command pale
   account itself, which is usually the account email, or the variable name (`ANTHROPIC_API_KEY`)
   for a key from the environment. Generic labels (`claude_code`, `hermes_pkce`, `device_code`, ...)
   show as "Claude 1", "ChatGPT 2", and so on.
+- **Claude Code (subscription)** appears when the `claude-subscription-directsdk-experimental` provider
+  plugin is installed and enabled. Without a pool it is one row, the login the provider uses (its
+  `claude_config_dir` setting), with no star: it is not a fallback for the `anthropic` accounts, and
+  Hermes uses it only in chats on that provider. Logins added with
+  `hermes auth add claude-subscription-directsdk-experimental --label "Name"` show one chip each.
 - **☆ / ★ Default**: the starred account is the one Hermes tries first. Clicking the star moves
   that account to the top of Hermes's credential pool, the same thing
   `hermes auth priority <provider> <account> 0` does. With the default `fill_first` strategy
@@ -105,6 +111,8 @@ hermes auth remove anthropic "Work"          # index, entry id or exact label
   sources, labels, auth type, status and order. The plugin's code never touches a token field (a
   test enforces this). Reading the pool is `load_pool()`, which is Hermes's own code: it can seed
   or refresh rows and write Hermes's auth store, as it does for any caller.
+- Whether the `claude-subscription-directsdk-experimental` provider is registered, through Hermes's
+  public `providers.get_provider_profile`. Its usage windows come from `model.options` like the others.
 - Its two declared secrets, through `agent.secret_scope.get_secret`. It never opens `.env`,
   `auth.json` or any other credential file, and never reads `os.environ` for secrets.
 - Its own settings file.

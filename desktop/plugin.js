@@ -23,8 +23,10 @@ const STATUS_KEY = ['plan-usage-status']
 const USAGE_KEY = ['plan-usage-model-options']
 const CONFIG_KEY = ['plan-usage-config']
 const CLICK_REFRESH_MS = 30_000
-const FAMILY = { claude: 'Claude', codex: 'ChatGPT / Codex' }
-const SLUG = { claude: 'anthropic', codex: 'openai-codex' }
+const CLAUDE_CODE = 'claude-subscription-directsdk-experimental'
+const FAMILY = { claude: 'Claude', codex: 'ChatGPT / Codex', claude_code: 'Claude Code' }
+const SLUG = { claude: 'anthropic', codex: 'openai-codex', claude_code: CLAUDE_CODE }
+const POOL_SECTIONS = ['codex', 'claude', 'claude_code']  // chip and warning order
 
 let _rest = null
 let _storage = null
@@ -104,7 +106,11 @@ function isLimited(windows) {
  */
 function joinUsage(section, options, slug) {
   const rows = (section?.accounts || []).map(r => ({ ...r, windows: [], state: r.dead ? 'unavailable' : 'unknown', resets_at: null }))
-  const usage = providerRow(options, slug)?.usage
+  const prow = providerRow(options, slug)
+  // A provider's own login (not a pool entry, e.g. Claude Code's config dir) is signed out when
+  // model.options says the provider is not authenticated.
+  if (prow && prow.authenticated === false) for (const r of rows) if (r.login) r.state = 'unavailable'
+  const usage = prow?.usage
   if (!usage) return rows
   if (Array.isArray(usage.accounts) && usage.accounts.length) {
     const used = new Set()
@@ -122,7 +128,7 @@ function joinUsage(section, options, slug) {
     }
     return rows
   }
-  const live = rows.filter(r => !r.dead)
+  const live = rows.filter(r => !r.dead && r.state !== 'unavailable')
   if (live.length === 1 && Array.isArray(usage.windows) && usage.windows.length) {
     live[0].windows = usage.windows
     live[0].state = isLimited(usage.windows) ? 'limited' : 'ready'
@@ -207,7 +213,7 @@ function accountChip(acc, family) {
   if (!ws.length) {
     const why = {
       unknown: 'no usage data from Hermes yet',
-      unavailable: 'signed out — sign in again with hermes auth add',
+      unavailable: acc.login ? 'signed out — sign in to Claude Code again (claude auth login)' : 'signed out — sign in again with hermes auth add',
       limited: `limit reached${acc.resets_at ? ` · ${fmtReset(acc.resets_at)}` : ''}`
     }[acc.state] || acc.state
     return jsx(Chip, { key: acc.key, tone: acc.state === 'unavailable' || acc.state === 'limited' ? 'bad' : 'muted', text: `${acc.name} …`,
@@ -219,6 +225,8 @@ function accountChip(acc, family) {
     `${acc.name} — ${family}`,
     ...ws.map(w => `${w.label}: ${Math.round(w.used_percent)}% used, ${Math.max(0, 100 - Math.round(w.used_percent))}% left${w.resets_at ? ` · ${fmtReset(w.resets_at)}` : ''}`),
     acc.state === 'limited' ? 'Limit reached' : null,
+    // A provider's own login is not a fallback pool: Hermes uses it only in chats on that provider.
+    acc.login ? `Used by chats on the ${CLAUDE_CODE} provider` :
     acc.is_default && acc.in_use ? 'Default — Hermes is using this account' : acc.is_default ? 'Default — out for now, Hermes is using a fallback' : acc.in_use ? 'In use as fallback' : null,
     'Click to refresh'
   ]
@@ -308,7 +316,7 @@ function _warnedOnce(mark) {
 /** Pure: which warnings this joined snapshot calls for. */
 function fallbackWarnings(views, { nearLimit = false } = {}) {
   const out = []
-  for (const key of ['codex', 'claude']) {
+  for (const key of POOL_SECTIONS) {
     const sec = views[key]
     const family = FAMILY[key]
     const order = sec?.order
@@ -361,7 +369,7 @@ function pollMs(q) {
 
 function StatusGroup() {
   const { data, error } = useQuery({ queryKey: STATUS_KEY, queryFn: () => _rest('/status'), refetchInterval: pollMs, staleTime: 20_000 })
-  const wantsUsage = !!(data && (data.claude || data.codex || data.nous))
+  const wantsUsage = !!(data && (data.claude || data.codex || data.claude_code || data.nous))
   const pollSeconds = Math.max(60, Number(data?.poll_seconds) || 120)
   const { data: options, isFetched } = useQuery({
     queryKey: USAGE_KEY,
@@ -371,7 +379,7 @@ function StatusGroup() {
     refetchOnWindowFocus: false,
     staleTime: 20_000
   })
-  const views = { claude: sectionView(data, options, 'claude'), codex: sectionView(data, options, 'codex') }
+  const views = Object.fromEntries(POOL_SECTIONS.map(key => [key, sectionView(data, options, key)]))
   useFallbackWarnings(views, !!data && isFetched, data, options)
   if (error && !data) {
     return jsx(Chip, { tone: 'muted', text: 'Plan usage off', tip: tipLines(['Plan Usage backend not reachable',
@@ -383,13 +391,11 @@ function StatusGroup() {
   // count for the default / fallback order above.
   const shown = acc => acc.enabled && !acc.duplicate && !acc.api_key
   if (data.nous) chips.push(nousChip(data.nous, options))
-  if (views.codex) {
-    if (!views.codex.ok) chips.push(jsx(Chip, { key: 'codex-err', tone: 'bad', text: 'ChatGPT !', tip: tipLines(['ChatGPT / Codex', views.codex.error]) }))
-    chips.push(...views.codex.accounts.filter(shown).map(a => accountChip(a, FAMILY.codex)))
-  }
-  if (views.claude) {
-    if (!views.claude.ok) chips.push(jsx(Chip, { key: 'claude-err', tone: 'bad', text: 'Claude !', tip: tipLines(['Claude', views.claude.error]) }))
-    chips.push(...views.claude.accounts.filter(shown).map(a => accountChip(a, FAMILY.claude)))
+  for (const key of POOL_SECTIONS) {
+    const view = views[key]
+    if (!view) continue
+    if (!view.ok) chips.push(jsx(Chip, { key: `${key}-err`, tone: 'bad', text: `${FAMILY[key].split(' /')[0]} !`, tip: tipLines([FAMILY[key], view.error]) }))
+    chips.push(...view.accounts.filter(shown).map(a => accountChip(a, FAMILY[key])))
   }
   if (data.api) chips.push(...(data.api.keys || []).map(apiChip))
   return jsx(Fragment, { children: chips })
@@ -400,6 +406,7 @@ function StatusGroup() {
 const SECTION_META = {
   claude: { title: 'Claude', sub: 'Plan windows for each Claude account in Hermes' },
   codex: { title: 'ChatGPT / Codex', sub: 'Plan windows for each ChatGPT account in Hermes' },
+  claude_code: { title: 'Claude Code (subscription)', sub: `Plan windows for the Claude login the ${CLAUDE_CODE} provider uses` },
   nous: { title: 'Nous Portal', sub: 'Subscription and top-up credits' },
   api: { title: 'API spend', sub: 'Month-to-date (UTC) spend from Anthropic / OpenAI Admin keys' }
 }
@@ -407,6 +414,7 @@ const SECTION_META = {
 const SECTION_HELP = {
   codex: 'Add another ChatGPT account with: hermes auth add openai-codex --label "Name". Remove one with: hermes auth remove openai-codex <id>.',
   claude: 'Add another Claude account with: hermes auth add anthropic --label "Name". Remove one with: hermes auth remove anthropic <id>.',
+  claude_code: `Without a pool this is the login the provider's claude_config_dir setting points at. Add more logins with: hermes auth add ${CLAUDE_CODE} --label "Name".`,
   api: 'Only Admin keys can read spend: sk-ant-admin… (Anthropic organization) or sk-admin… (OpenAI organization owner). Paste them on the Agent settings sub-page; Hermes stores them. This page never shows the values.'
 }
 
@@ -487,17 +495,19 @@ function SettingsPage() {
     const rows = (data?.accounts || []).filter(a => a.section === section)
     if (!rows.length) {
       return jsx('div', { className: 'text-xs text-(--ui-text-tertiary)',
-        children: `No account yet. Add one in a terminal: hermes auth add ${cli} --label "Name"` })
+        children: section === 'claude_code'
+          ? `Install and enable the ${CLAUDE_CODE} provider plugin to see its plan windows.`
+          : `No account yet. Add one in a terminal: hermes auth add ${cli} --label "Name"` })
     }
     return rows.map(acc => jsx(ItemRow, {
       key: acc.key,
       on: acc.api_key ? true : isOn(acc.key), onToggle: acc.api_key ? null : v => toggle(acc.key, v),
       value: draft.names[acc.key] ?? '', placeholder: acc.name,
       onName: v => setName('names', acc.key, v),
-      caption: [acc.pool_label ? `Hermes account: ${acc.pool_label}` : 'Hermes account',
+      caption: [acc.login ? 'Claude Code login (the provider\'s claude_config_dir)' : acc.pool_label ? `Hermes account: ${acc.pool_label}` : 'Hermes account',
         acc.api_key ? 'API key, no plan windows (no chip; still in the fallback order)' : null,
         acc.dead ? 'signed out' : null].filter(Boolean).join(' · '),
-      extra: acc.is_default
+      extra: acc.login ? null : acc.is_default
         ? jsx(Tip, { label: 'Hermes uses this account first and falls back to the next one only when it runs out',
             children: jsxs('span', { className: 'inline-flex items-center gap-1 rounded-full border border-(--ui-stroke-secondary) px-2 py-0.5 text-[0.6875rem] text-(--ui-text-secondary)',
               children: [jsx(Codicon, { name: 'star-full' }), 'Default'] }) })
@@ -542,6 +552,7 @@ function SettingsPage() {
       section('nous'),
       section('codex', accountRows('codex')),
       section('claude', accountRows('claude')),
+      section('claude_code', accountRows('claude_code')),
       section('api', keyRows()),
       jsx(ToggleRow, {
         wide: true, label: 'Almost-out warnings',
@@ -565,12 +576,12 @@ function SettingsPage() {
 }
 
 // Pure helpers, for the offline tests (tests/js/warnings.test.mjs).
-export const _test = { warnMark, alreadyWarned, fallbackWarnings }
+export const _test = { warnMark, alreadyWarned, fallbackWarnings, joinUsage }
 
 export default {
   id: ID,
   name: 'Plan Usage',
-  description: 'Claude / ChatGPT plan windows per account, Nous credits and Admin-key API spend in the status bar.',
+  description: 'Claude / ChatGPT / Claude Code plan windows per account, Nous credits and Admin-key API spend in the status bar.',
   register(ctx) {
     _rest = ctx.rest
     _storage = ctx.storage

@@ -64,3 +64,38 @@ test('old-format and junk storage entries are ignored', () => {
   const m = warnMark('near:claude:Main:Current week', iso(reset))
   assert.equal(alreadyWarned(['near:claude:Main:Current week:2026-11-20T10', 42, null], m), false)
 })
+
+// ── Claude Code subscription provider (claude-subscription-directsdk-experimental) ──
+
+const { _test: { joinUsage } } = await import('../../desktop/plugin.js')
+const CC = 'claude-subscription-directsdk-experimental'
+const loginSection = { accounts: [{ key: `${CC}:login`, pool_label: '', name: 'JAMKS', login: true, dead: false, is_default: true }] }
+const ccWindows = [{ label: 'Current session', used_percent: 8, resets_at: iso(reset), scope: 'account' },
+  { label: 'Current week', used_percent: 2, resets_at: iso(reset + 48 * HOUR), scope: 'account' }]
+
+test('the Claude Code login gets the provider gauge from model.options', () => {
+  const options = { providers: [{ slug: 'anthropic', usage: { windows: [{ label: 'Current week', used_percent: 100, scope: 'account' }] } },
+    { slug: CC, authenticated: true, usage: { windows: ccWindows } }]}
+  const [row] = joinUsage(loginSection, options, CC)
+  assert.equal(row.state, 'ready')
+  assert.deepEqual(row.windows.map(w => w.used_percent), [8, 2])  // its own numbers, not the anthropic row's
+})
+
+test('a signed-out Claude Code login shows as unavailable, never with stale windows', () => {
+  const [row] = joinUsage(loginSection, { providers: [{ slug: CC, authenticated: false, usage: { windows: ccWindows } }] }, CC)
+  assert.equal(row.state, 'unavailable')
+  assert.deepEqual(row.windows, [])
+})
+
+test('no provider row yet: the login waits as unknown', () => {
+  const [row] = joinUsage(loginSection, { providers: [] }, CC)
+  assert.equal(row.state, 'unknown')
+})
+
+test('an exhausted Claude Code login raises the all-out warning for its own family', () => {
+  const v = { claude_code: { ok: true, order: { strategy: 'fill_first', fallback_active: false, all_out: true, default_resets_at: iso(reset) },
+    accounts: [] } }
+  const [w] = fallbackWarnings(v)
+  assert.equal(w.title, 'Claude Code: every account is out')
+  assert.match(w.id, /^allout:claude_code@/)
+})

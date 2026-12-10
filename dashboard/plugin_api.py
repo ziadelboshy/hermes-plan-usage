@@ -2,6 +2,8 @@
 
 Sections (each can be switched off on the plugin's Settings -> Plugins -> Plan Usage page):
   claude  - the Anthropic accounts in Hermes's credential pool (names, order, default)
+  claude_code - the Claude Code subscription provider plugin (claude-subscription-directsdk-experimental):
+            its pooled logins, or, with no pool, the one login the plugin is set to use
   codex   - the openai-codex accounts in Hermes's credential pool (names, order, default)
   nous    - Nous Portal subscription + top-up credits, through Hermes's own credits view
   api     - month-to-date API spend from an Anthropic and/or OpenAI *Admin* key
@@ -55,8 +57,13 @@ router = APIRouter()
 PLUGIN_ID = "plan-usage"
 SETTINGS_FILE = "settings.json"
 
-SECTIONS = ("nous", "codex", "claude", "api")  # display order
-POOL_PROVIDERS = {"claude": "anthropic", "codex": "openai-codex"}
+SECTIONS = ("nous", "codex", "claude", "claude_code", "api")  # display order
+# Claude Code subscription provider plugin (drives a Claude plan through the official CLI). Its usage
+# windows come from the same model.options cache; its logins can be pooled or a single config dir.
+CLAUDE_CODE = "claude-subscription-directsdk-experimental"
+POOL_PROVIDERS = {"claude": "anthropic", "codex": "openai-codex", "claude_code": CLAUDE_CODE}
+FAMILY_NAMES = {"anthropic": "Claude", "openai-codex": "ChatGPT", CLAUDE_CODE: "Claude Code"}
+LOGIN_KEY = "login"  # settings key suffix of the provider's own (unpooled) login: <provider>:login
 # Fixed Admin-key slots. Each is a declared config_schema secret (plugin.yaml), read via get_secret.
 ADMIN_KEYS = (
     {"env": "ANTHROPIC_ADMIN_KEY", "provider": "anthropic"},
@@ -178,7 +185,7 @@ def default_account_name(provider: str, label: str, index: int) -> str:
     """Pool label when the user chose one (hermes auth add --label), else 'Claude 1' / 'ChatGPT 1'."""
     if label and not _AUTO_LABEL_RE.match(label):
         return label[:NAME_MAX]
-    return f"{'Claude' if provider == 'anthropic' else 'ChatGPT'} {index}"
+    return f"{FAMILY_NAMES.get(provider, provider)} {index}"
 
 
 def _is_manual(source: str) -> bool:
@@ -242,12 +249,42 @@ def pool_accounts(provider: str, names: dict, disabled: Optional[set] = None) ->
             # but it still counts for the default / fallback order.
             "api_key": str(getattr(entry, "auth_type", "") or "") == "api_key",
             "is_default": False,
+            "login": False,
         })
+    if not rows and provider == CLAUDE_CODE:
+        return _claude_code_login(names, disabled, strategy)
     first_live = next((r for r in rows if not r["dead"]), None)
     if first_live is not None:
         first_live["is_default"] = True
     hint = None if rows else f"No {provider} account in Hermes. Add one with: hermes auth add {provider} --label \"Name\""
     return {"ok": True, "accounts": rows, "strategy": strategy, "hint": hint}
+
+
+def _provider_installed(provider: str) -> bool:
+    """Whether Hermes has this provider registered (its plugin is installed and enabled)."""
+    try:
+        from providers import get_provider_profile
+
+        return get_provider_profile(provider) is not None
+    except Exception:
+        logger.debug("plan-usage: provider registry unavailable", exc_info=True)
+        return False
+
+
+def _claude_code_login(names: dict, disabled: set, strategy: str) -> dict:
+    """The Claude Code provider with an empty pool uses one login: the Claude config dir its own
+    ``claude_config_dir`` setting (or the environment) selects. That login is one row keyed
+    ``<provider>:login``; model.options reports its windows as the provider's single-account gauge.
+    It is not a pool entry, so it has no star."""
+    if not _provider_installed(CLAUDE_CODE):
+        return {"ok": True, "accounts": [], "strategy": strategy,
+                "hint": f"Install and enable the {CLAUDE_CODE} provider plugin to see its plan windows."}
+    key = f"{CLAUDE_CODE}:{LOGIN_KEY}"
+    return {"ok": True, "strategy": strategy, "hint": None, "accounts": [{
+        "key": key, "provider": CLAUDE_CODE, "pool_label": "",
+        "name": names.get(key) or FAMILY_NAMES[CLAUDE_CODE], "custom_name": bool(names.get(key)),
+        "enabled": key not in disabled, "dead": False, "api_key": False, "is_default": True, "login": True,
+    }]}
 
 
 def set_default_account(key: str) -> dict:
@@ -260,6 +297,8 @@ def set_default_account(key: str) -> dict:
     provider, _, rest = key.partition(":")
     if provider not in POOL_PROVIDERS.values() or not rest:
         raise ValueError("unknown account")
+    if provider == CLAUDE_CODE and rest == LOGIN_KEY:
+        raise ValueError("this Claude Code login is not in Hermes's credential pool, so there is nothing to reorder")
     from agent.credential_pool import get_pool_strategy, load_pool
 
     pool = load_pool(provider)
@@ -565,7 +604,8 @@ def get_config():
         data = pool_accounts(provider, cfg["names"], set(cfg["disabled"]))
         for row in data.get("accounts", []):
             accounts.append({k: row[k] for k in ("key", "provider", "pool_label", "name", "custom_name",
-                                                  "enabled", "is_default", "dead", "api_key")} | {"section": section})
+                                                  "enabled", "is_default", "dead", "api_key", "login")}
+                            | {"section": section})
     return {"config": cfg, "accounts": accounts, "api_keys": admin_key_slots(cfg)}
 
 

@@ -26,7 +26,7 @@ SECRET = "sk-ant-admin01-SECRET-VALUE"
 
 def test_config_defaults(api):
     cfg = api.load_config()  # nothing on disk yet
-    assert cfg == {"sections": {"nous": True, "codex": True, "claude": True, "api": True},
+    assert cfg == {"sections": {"nous": True, "codex": True, "claude": True, "claude_code": True, "api": True},
                    "names": {}, "key_names": {}, "disabled": [], "poll_seconds": 120,
                    "warn_near_limit": False}
     assert api.normalize_config("garbage") == cfg
@@ -43,7 +43,7 @@ def test_normalize_config_validation(api):
         "poll_seconds": 5,
         "unknown": 1,
     })
-    assert cfg["sections"] == {"nous": True, "codex": True, "claude": True, "api": False}
+    assert cfg["sections"] == {"nous": True, "codex": True, "claude": True, "claude_code": True, "api": False}
     assert cfg["names"] == {"anthropic:abc": "Work Max"}
     assert cfg["key_names"] == {"ANTHROPIC_ADMIN_KEY": "Org"}
     assert cfg["disabled"] == ["anthropic:abc", "OPENAI_ADMIN_KEY"]
@@ -228,6 +228,7 @@ def test_default_account_name(api):
     assert api.default_account_name("openai-codex", "device_code", 2) == "ChatGPT 2"
     assert api.default_account_name("anthropic", "Work", 1) == "Work"
     assert api.default_account_name("anthropic", "", 4) == "Claude 4"
+    assert api.default_account_name(api.CLAUDE_CODE, "claude-subscription-directsdk-experimental-oauth-1", 2) == "Claude Code 2"
 
 
 def test_pool_accounts_rows_names_default_and_no_tokens(api, pools):
@@ -260,6 +261,60 @@ def test_pool_accounts_without_hermes_api(api, monkeypatch):
     monkeypatch.setitem(sys.modules, "agent.credential_pool", None)  # import -> ImportError
     out = api.pool_accounts("anthropic", {})
     assert out["ok"] is False and "unavailable" in out["error"] and out["accounts"] == []
+
+
+# ── Claude Code subscription provider (claude-subscription-directsdk-experimental) ──
+
+def test_claude_code_without_pool_is_one_login_row(api, pools, fake_module):
+    fake_module("providers", get_provider_profile=lambda slug: object() if slug == api.CLAUDE_CODE else None)
+    key = f"{api.CLAUDE_CODE}:login"
+    out = api.pool_accounts(api.CLAUDE_CODE, {key: "JAMKS"})
+    assert out["ok"] and out["hint"] is None
+    [row] = out["accounts"]
+    assert row["key"] == key and row["name"] == "JAMKS" and row["custom_name"]
+    assert row["login"] and row["is_default"] and row["enabled"] and not row["api_key"] and not row["dead"]
+    assert api.pool_accounts(api.CLAUDE_CODE, {}, {key})["accounts"][0]["name"] == "Claude Code"
+    assert api.pool_accounts(api.CLAUDE_CODE, {}, {key})["accounts"][0]["enabled"] is False
+
+
+def test_claude_code_provider_not_installed_shows_nothing(api, pools, fake_module):
+    fake_module("providers", get_provider_profile=lambda slug: None)
+    out = api.pool_accounts(api.CLAUDE_CODE, {})
+    assert out["ok"] and out["accounts"] == [] and api.CLAUDE_CODE in out["hint"]
+    fake_module("providers", get_provider_profile=lambda slug: 1 / 0)  # registry error: same, never a crash
+    assert api.pool_accounts(api.CLAUDE_CODE, {})["accounts"] == []
+
+
+def test_claude_code_pooled_logins_are_normal_pool_rows(api, pools, fake_module):
+    from conftest import FakePool
+
+    fake_module("providers", get_provider_profile=lambda slug: object())
+    pools["pools"][api.CLAUDE_CODE] = FakePool([entry("j1", "JAMKS", source="config_dir"), entry("m1", "Max", source="token")])
+    out = api.pool_accounts(api.CLAUDE_CODE, {})
+    assert [r["key"] for r in out["accounts"]] == [f"{api.CLAUDE_CODE}:config_dir", f"{api.CLAUDE_CODE}:token"]
+    assert [r["name"] for r in out["accounts"]] == ["JAMKS", "Max"]
+    assert not any(r["login"] for r in out["accounts"]) and out["accounts"][0]["is_default"]
+    assert "tok-SECRET-VALUE" not in json.dumps(out)
+    assert api.set_default_account(f"{api.CLAUDE_CODE}:token") == {"ok": True}  # pooled rows can be starred
+
+
+def test_claude_code_login_row_cannot_be_starred(api, pools):
+    with pytest.raises(ValueError, match="not in Hermes's credential pool"):
+        api.set_default_account(f"{api.CLAUDE_CODE}:login")
+    assert api.post_default({"key": f"{api.CLAUDE_CODE}:login"})["ok"] is False
+
+
+def test_claude_code_section_in_status_and_config(api, pools, fake_module, monkeypatch):
+    fake_module("providers", get_provider_profile=lambda slug: object())
+    fake_module("agent.secret_scope", get_secret=lambda name, default=None: None)
+    monkeypatch.setattr(api, "_nous_state", lambda force: {"ok": True})
+    status = api.build_status()
+    assert status["claude_code"]["accounts"][0]["key"] == f"{api.CLAUDE_CODE}:login"
+    rows = [a for a in api.get_config()["accounts"] if a["section"] == "claude_code"]
+    assert len(rows) == 1 and rows[0]["login"] is True
+    # The login key is a valid settings key, so a display name for it survives normalize_config.
+    assert api.normalize_config({"names": {f"{api.CLAUDE_CODE}:login": "JAMKS"}})["names"] == {
+        f"{api.CLAUDE_CODE}:login": "JAMKS"}
 
 
 def test_set_default_moves_entry_to_top(api, pools):
@@ -398,11 +453,11 @@ def test_sections_switched_off_are_not_built(api, fake_module, monkeypatch):
     monkeypatch.setattr(api, "pool_accounts", lambda *a, **k: called.append("pool") or {"ok": True, "accounts": []})
     monkeypatch.setattr(api, "_nous_state", lambda force: called.append("nous") or {"ok": True})
     monkeypatch.setattr(api, "_api_state", lambda cfg, force: called.append("api") or {"ok": True, "keys": []})
-    api.save_config({"sections": {"claude": False, "codex": False, "nous": False, "api": False}})
+    api.save_config({"sections": {"claude": False, "codex": False, "claude_code": False, "nous": False, "api": False}})
     out = api.build_status()
     assert called == []
-    assert not {"claude", "codex", "nous", "api"} & set(out)
-    api.save_config({"sections": {"claude": True, "codex": False, "nous": True, "api": False}})
+    assert not {"claude", "codex", "claude_code", "nous", "api"} & set(out)
+    api.save_config({"sections": {"claude": True, "codex": False, "claude_code": False, "nous": True, "api": False}})
     out = api.build_status()
     assert called == ["pool", "nous"] and {"claude", "nous"} <= set(out) and "codex" not in out
 
