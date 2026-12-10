@@ -268,10 +268,10 @@ def test_pool_accounts_without_hermes_api(api, monkeypatch):
 def test_claude_code_without_pool_is_one_login_row(api, pools, fake_module):
     fake_module("providers", get_provider_profile=lambda slug: object() if slug == api.CLAUDE_CODE else None)
     key = f"{api.CLAUDE_CODE}:login"
-    out = api.pool_accounts(api.CLAUDE_CODE, {key: "JAMKS"})
+    out = api.pool_accounts(api.CLAUDE_CODE, {key: "Team seat"})
     assert out["ok"] and out["hint"] is None
     [row] = out["accounts"]
-    assert row["key"] == key and row["name"] == "JAMKS" and row["custom_name"]
+    assert row["key"] == key and row["name"] == "Team seat" and row["custom_name"]
     assert row["login"] and row["is_default"] and row["enabled"] and not row["api_key"] and not row["dead"]
     assert api.pool_accounts(api.CLAUDE_CODE, {}, {key})["accounts"][0]["name"] == "Claude Code"
     assert api.pool_accounts(api.CLAUDE_CODE, {}, {key})["accounts"][0]["enabled"] is False
@@ -289,10 +289,10 @@ def test_claude_code_pooled_logins_are_normal_pool_rows(api, pools, fake_module)
     from conftest import FakePool
 
     fake_module("providers", get_provider_profile=lambda slug: object())
-    pools["pools"][api.CLAUDE_CODE] = FakePool([entry("j1", "JAMKS", source="config_dir"), entry("m1", "Max", source="token")])
+    pools["pools"][api.CLAUDE_CODE] = FakePool([entry("t1", "Team seat", source="config_dir"), entry("m1", "Max", source="token")])
     out = api.pool_accounts(api.CLAUDE_CODE, {})
     assert [r["key"] for r in out["accounts"]] == [f"{api.CLAUDE_CODE}:config_dir", f"{api.CLAUDE_CODE}:token"]
-    assert [r["name"] for r in out["accounts"]] == ["JAMKS", "Max"]
+    assert [r["name"] for r in out["accounts"]] == ["Team seat", "Max"]
     assert not any(r["login"] for r in out["accounts"]) and out["accounts"][0]["is_default"]
     assert "tok-SECRET-VALUE" not in json.dumps(out)
     assert api.set_default_account(f"{api.CLAUDE_CODE}:token") == {"ok": True}  # pooled rows can be starred
@@ -313,8 +313,8 @@ def test_claude_code_section_in_status_and_config(api, pools, fake_module, monke
     rows = [a for a in api.get_config()["accounts"] if a["section"] == "claude_code"]
     assert len(rows) == 1 and rows[0]["login"] is True
     # The login key is a valid settings key, so a display name for it survives normalize_config.
-    assert api.normalize_config({"names": {f"{api.CLAUDE_CODE}:login": "JAMKS"}})["names"] == {
-        f"{api.CLAUDE_CODE}:login": "JAMKS"}
+    assert api.normalize_config({"names": {f"{api.CLAUDE_CODE}:login": "Team seat"}})["names"] == {
+        f"{api.CLAUDE_CODE}:login": "Team seat"}
 
 
 def test_set_default_moves_entry_to_top(api, pools):

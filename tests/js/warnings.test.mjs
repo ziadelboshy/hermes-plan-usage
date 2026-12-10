@@ -69,7 +69,7 @@ test('old-format and junk storage entries are ignored', () => {
 
 const { _test: { joinUsage } } = await import('../../desktop/plugin.js')
 const CC = 'claude-subscription-directsdk-experimental'
-const loginSection = { accounts: [{ key: `${CC}:login`, pool_label: '', name: 'JAMKS', login: true, dead: false, is_default: true }] }
+const loginSection = { accounts: [{ key: `${CC}:login`, pool_label: '', name: 'Team seat', login: true, dead: false, is_default: true }] }
 const ccWindows = [{ label: 'Current session', used_percent: 8, resets_at: iso(reset), scope: 'account' },
   { label: 'Current week', used_percent: 2, resets_at: iso(reset + 48 * HOUR), scope: 'account' }]
 
