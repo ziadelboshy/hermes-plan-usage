@@ -36,8 +36,11 @@ backend. Requires Hermes 0.23.0 or newer and the Hermes desktop app.
 
 ## Settings
 
-Everything lives under **Settings → Plugins → Plan Usage** (the command palette's
-"Plan Usage: settings" opens it). The page is saved per Hermes profile:
+Everything lives under **Settings → Plugins → Plan Usage** (in the redesigned 1.0 Settings:
+**Settings → Advanced → Plugins › Plan Usage**). Right-clicking any Plan Usage chip opens it, and
+so does the command palette's "Plan Usage: settings". The status bar belongs to the app, not to a
+profile, so the page is saved once for every Hermes profile (in the root Hermes home); the star
+(default account) still reorders the active profile's credential pool:
 
 - Switch each section (Nous, ChatGPT / Codex, Claude, API spend) on or off.
 - Switch each account and each Admin key on or off, and give it a display name ("Work", "Personal").
@@ -119,8 +122,9 @@ hermes auth remove anthropic "Work"          # index, entry id or exact label
 
 **What it writes**
 
-- `<HERMES_HOME>/plugin-data/plan-usage/settings.json`: section and account switches, display
-  names, poll interval, the almost-out warning switch. No secrets.
+- `<root HERMES_HOME>/plugin-data/plan-usage/settings.json`: section and account switches, display
+  names, poll interval, the almost-out warning switch. One file shared by every profile (resolved
+  with the public `hermes_constants.get_default_hermes_root`). No secrets.
 - Desktop plugin storage (`hermes.plugin.plan-usage.*`): the ids of warnings already shown.
 - Only when you click the star: the credential-pool order, through Hermes's
   `CredentialPool.move_entry` (Hermes writes the order to the auth store that owns the accounts).
@@ -188,7 +192,7 @@ are faked) and need only `pytest` (plus Node 20.6+ for the JS warning tests):
 
 ```bash
 python -m pytest -q
-node --import ./tests/js/register.mjs --test tests/js/warnings.test.mjs   # Node 20.6+
+node --import ./tests/js/register.mjs --test tests/js/warnings.test.mjs tests/js/profile.test.mjs   # Node 20.6+
 ```
 
 They also pass with a Hermes checkout on `PYTHONPATH`. Validate the package the way the catalog

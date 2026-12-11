@@ -16,7 +16,7 @@ import {
   Tip, ToggleRow, cn, haptic, host, pluginSettingsHref, queryClient, useQuery,
 } from '@hermes/plugin-sdk'
 import { Fragment, jsx, jsxs } from 'react/jsx-runtime'
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 
 const ID = 'plan-usage'
 const STATUS_KEY = ['plan-usage-status']
@@ -31,6 +31,27 @@ const POOL_SECTIONS = ['codex', 'claude', 'claude_code']  // chip and warning or
 let _rest = null
 let _storage = null
 let _lastClick = 0
+
+// ── active profile (query-cache scope) ────────────────────────────────────────
+// Desktop routes ctx.rest / host.request to the active profile, and model.options (usage windows,
+// pool order) differ per profile. Keying the caches by profile keeps one profile's answer from being
+// shown under another after a switch. Settings themselves are one file for all profiles (backend).
+const NO_PROFILE = { get: () => '', listen: () => () => {} }
+
+function profileAtom() {
+  const a = host.state?.profile
+  return a && typeof a.get === 'function' && typeof a.listen === 'function' ? a : NO_PROFILE
+}
+
+const subscribeProfile = cb => profileAtom().listen(cb)
+const currentProfile = () => String(profileAtom().get() || '')
+const useProfile = () => useSyncExternalStore(subscribeProfile, currentProfile)
+const scoped = (key, profile) => [...key, profile]
+
+function openSettings(e) {
+  e?.preventDefault?.()
+  host.navigate(pluginSettingsHref(ID))
+}
 
 // ── formatting ────────────────────────────────────────────────────────────────
 
@@ -166,6 +187,8 @@ function sectionView(data, options, key) {
 
 // ── chips ─────────────────────────────────────────────────────────────────────
 
+const CHIP_HINT = 'Click to refresh · right-click for settings'
+
 const CHIP = cn(
   'inline-flex h-full items-center gap-1 px-1.5 text-[0.6875rem] tabular-nums transition-colors whitespace-nowrap',
   'text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground'
@@ -179,7 +202,7 @@ async function refreshNow() {
   haptic('tap')
   try {
     const fresh = await _rest('/refresh', { method: 'POST', body: {} })
-    if (fresh && typeof fresh === 'object') queryClient.setQueryData(STATUS_KEY, fresh)
+    if (fresh && typeof fresh === 'object') queryClient.setQueryData(scoped(STATUS_KEY, currentProfile()), fresh)
     queryClient.invalidateQueries({ queryKey: USAGE_KEY })
     // Background fetches land a few seconds later.
     setTimeout(() => {
@@ -196,6 +219,7 @@ function Chip({ tone, text, tip }) {
       type: 'button',
       className: CHIP,
       onClick: refreshNow,
+      onContextMenu: openSettings,
       children: [jsx(StatusDot, { tone }), jsx('span', { children: text })]
     })
   })
@@ -217,7 +241,7 @@ function accountChip(acc, family) {
       limited: `limit reached${acc.resets_at ? ` · ${fmtReset(acc.resets_at)}` : ''}`
     }[acc.state] || acc.state
     return jsx(Chip, { key: acc.key, tone: acc.state === 'unavailable' || acc.state === 'limited' ? 'bad' : 'muted', text: `${acc.name} …`,
-      tip: tipLines([`${acc.name} (${family})`, why, 'Click to refresh']) })
+      tip: tipLines([`${acc.name} (${family})`, why, CHIP_HINT]) })
   }
   const maxUsed = Math.max(...ws.map(w => Number(w.used_percent) || 0))
   const text = `${acc.name} ${ws.map(w => `${w.short || shortLabel(w.label)} ${Math.round(w.used_percent)}%`).join(' · ')}`
@@ -228,7 +252,7 @@ function accountChip(acc, family) {
     // A provider's own login is not a fallback pool: Hermes uses it only in chats on that provider.
     acc.login ? `Used by chats on the ${CLAUDE_CODE} provider` :
     acc.is_default && acc.in_use ? 'Default — Hermes is using this account' : acc.is_default ? 'Default — out for now, Hermes is using a fallback' : acc.in_use ? 'In use as fallback' : null,
-    'Click to refresh'
+    CHIP_HINT
   ]
   return jsx(Chip, { key: acc.key, tone: acc.state === 'limited' ? 'bad' : toneForUsed(maxUsed), text, tip: tipLines(lines) })
 }
@@ -261,7 +285,8 @@ function nousChip(n, options) {
     ...ws.map(w => `${w.label}: ${Math.round(w.used_percent)}% used${w.resets_at ? ` · ${fmtReset(w.resets_at)}` : ''}`),
     ...(n.lines || []),
     n.depleted ? 'Paid access paused — top up in the Portal' : null,
-    n.fetched_at ? `Updated ${fmtWhen(n.fetched_at)}` : null
+    n.fetched_at ? `Updated ${fmtWhen(n.fetched_at)}` : null,
+    CHIP_HINT
   ]
   return jsx(Chip, { key: 'nous', tone, text, tip: tipLines(lines) })
 }
@@ -272,7 +297,7 @@ function apiChip(k) {
   return jsx(Chip, {
     key: k.env, tone: 'good', text: `${k.name} ${money(k.month_to_date_usd)}`,
     tip: tipLines([`${k.name} — month-to-date spend`, `${money(k.month_to_date_usd)} since ${k.period_start}`, k.note, `Key: ${k.env}`,
-      k.fetched_at ? `Updated ${fmtWhen(k.fetched_at)}` : null])
+      k.fetched_at ? `Updated ${fmtWhen(k.fetched_at)}` : null, CHIP_HINT])
   })
 }
 
@@ -368,11 +393,12 @@ function pollMs(q) {
 }
 
 function StatusGroup() {
-  const { data, error } = useQuery({ queryKey: STATUS_KEY, queryFn: () => _rest('/status'), refetchInterval: pollMs, staleTime: 20_000 })
+  const profile = useProfile()
+  const { data, error } = useQuery({ queryKey: scoped(STATUS_KEY, profile), queryFn: () => _rest('/status'), refetchInterval: pollMs, staleTime: 20_000 })
   const wantsUsage = !!(data && (data.claude || data.codex || data.claude_code || data.nous))
   const pollSeconds = Math.max(60, Number(data?.poll_seconds) || 120)
   const { data: options, isFetched } = useQuery({
-    queryKey: USAGE_KEY,
+    queryKey: scoped(USAGE_KEY, profile),
     queryFn: () => host.request('model.options', {}),
     enabled: wantsUsage,
     refetchInterval: pollSeconds * 1000,
@@ -444,7 +470,8 @@ function SettingsPage() {
   const [draft, setDraft] = useState(null)
   const [saving, setSaving] = useState(false)
   const [busyDefault, setBusyDefault] = useState(null)
-  const { data, error } = useQuery({ queryKey: CONFIG_KEY, queryFn: () => _rest('/config'), staleTime: 0, refetchOnWindowFocus: false })
+  const profile = useProfile()
+  const { data, error } = useQuery({ queryKey: scoped(CONFIG_KEY, profile), queryFn: () => _rest('/config'), staleTime: 0, refetchOnWindowFocus: false })
 
   // Seed the draft once, so a refetch (after a star click) never wipes unsaved edits.
   useEffect(() => { if (data?.config && !draft) setDraft(JSON.parse(JSON.stringify(data.config))) }, [data, draft])
@@ -576,7 +603,7 @@ function SettingsPage() {
 }
 
 // Pure helpers, for the offline tests (tests/js/warnings.test.mjs).
-export const _test = { warnMark, alreadyWarned, fallbackWarnings, joinUsage }
+export const _test = { warnMark, alreadyWarned, fallbackWarnings, joinUsage, currentProfile, scoped, openSettings }
 
 export default {
   id: ID,

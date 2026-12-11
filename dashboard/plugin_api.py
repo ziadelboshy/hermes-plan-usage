@@ -17,7 +17,8 @@ Credentials: the two Admin keys are declared ``config_schema`` secrets (``ANTHRO
 ``agent.secret_scope.get_secret``. The plugin never opens ``.env`` or ``auth.json``. Key values are
 never returned, logged or stored by this plugin.
 
-Writes: the plugin's own settings file under ``<HERMES_HOME>/plugin-data/plan-usage/``, and, only
+Writes: the plugin's own settings file under ``<root HERMES_HOME>/plugin-data/plan-usage/`` (one
+file shared by every profile, since the status bar is app-wide), and, only
 when the user clicks the star, the credential-pool order through Hermes's public
 ``CredentialPool.move_entry`` (same effect as ``hermes auth priority``).
 
@@ -99,10 +100,21 @@ _last_forced = 0.0
 # ── config (plugin-owned, in Hermes plugin storage) ──────────────────────────
 
 def _config_path() -> Path:
-    """``<HERMES_HOME>/plugin-data/plan-usage/settings.json`` (profile-scoped, outside the repo)."""
-    from plugins.plugin_storage import plugin_data_dir
+    """``<root HERMES_HOME>/plugin-data/plan-usage/settings.json``: ONE file for every profile.
 
-    return Path(plugin_data_dir(PLUGIN_ID)) / SETTINGS_FILE
+    The status bar belongs to the desktop app, not to a profile, but Desktop routes each plugin
+    request to the active profile. A per-profile file therefore made the chips swap between saved
+    names and defaults as the active profile changed. The root home is resolved with the public
+    ``hermes_constants.get_default_hermes_root`` (it ignores the per-request profile override and
+    maps a ``profiles/<name>`` process home back to its root). Older cores without it keep the
+    profile's own plugin-data dir."""
+    try:
+        from hermes_constants import get_default_hermes_root
+    except ImportError:
+        from plugins.plugin_storage import plugin_data_dir
+
+        return Path(plugin_data_dir(PLUGIN_ID)) / SETTINGS_FILE
+    return Path(get_default_hermes_root()) / "plugin-data" / PLUGIN_ID / SETTINGS_FILE
 
 
 def _clean_name(value: Any) -> str:

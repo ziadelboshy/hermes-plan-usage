@@ -17,7 +17,7 @@ from urllib.error import HTTPError, URLError
 
 import pytest
 
-from conftest import entry
+from conftest import entry, load_api
 
 SECRET = "sk-ant-admin01-SECRET-VALUE"
 
@@ -90,6 +90,27 @@ def test_storage_unavailable_uses_defaults(api, monkeypatch):
 
     monkeypatch.setattr(api, "_config_path", boom)
     assert api.load_config() == api.normalize_config({})
+
+
+def test_settings_file_is_shared_by_every_profile(fake_module, tmp_path):
+    """The status bar is app-wide: settings live in the root home, not the active profile's home
+    (a per-profile file showed default names whenever Desktop's active profile changed)."""
+    root = tmp_path / "root"
+    fake_module("hermes_constants", get_default_hermes_root=lambda: root)
+    fake_module("plugins.plugin_storage",
+                plugin_data_dir=lambda name: tmp_path / "root" / "profiles" / "work" / "plugin-data" / name)
+    module = load_api()
+    assert module._config_path() == root / "plugin-data" / "plan-usage" / "settings.json"
+    module.save_config({"names": {"anthropic:1": "Personal"}})
+    assert json.loads((root / "plugin-data" / "plan-usage" / "settings.json").read_text("utf-8"))["names"] == {
+        "anthropic:1": "Personal"}
+    assert module.load_config()["names"] == {"anthropic:1": "Personal"}
+
+
+def test_settings_path_falls_back_to_plugin_storage_on_older_cores(fake_module, tmp_path):
+    fake_module("hermes_constants")  # no get_default_hermes_root
+    fake_module("plugins.plugin_storage", plugin_data_dir=lambda name: tmp_path / "plugin-data" / name)
+    assert load_api()._config_path() == tmp_path / "plugin-data" / "plan-usage" / "settings.json"
 
 
 def test_post_config_sanitizes_body(api):
