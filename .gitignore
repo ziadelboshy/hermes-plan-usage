@@ -1,6 +1,8 @@
 # Personal settings never belong in the repo (the plugin keeps them in <HERMES_HOME>/plugin-data/plan-usage/)
 settings.json
 *.json.tmp
+# Settings file from releases before 0.3 (personal names and account ids)
+/config.json
 
 # Python
 __pycache__/

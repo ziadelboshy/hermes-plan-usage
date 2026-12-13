@@ -1,0 +1,111 @@
+// Offline tests for account chips, pool joins and polling helpers:
+// node --import ./tests/js/register.mjs --test tests/js/chips.test.mjs
+import test from 'node:test'
+import assert from 'node:assert/strict'
+
+const { _test: t } = await import('../../desktop/plugin.js')
+
+const H = 3_600_000, D = 24 * H
+const iso = ms => new Date(Date.now() + ms).toISOString()
+const CC = 'claude-subscription-directsdk-experimental'
+const row = (key, pool_label, extra = {}) => ({ key, name: pool_label, pool_label, enabled: true, ...extra })
+
+test('fmtPct floors like Hermes core: 99.6% is not "100%", slivers are "<1%"', () => {
+  assert.equal(t.fmtPct(99.6), '99%')
+  assert.equal(t.fmtPct(100), '100%')
+  assert.equal(t.fmtPct(0.2), '<1%')
+  assert.equal(t.fmtPct(0), '0%')
+  assert.equal(t.fmtPct(NaN), '0%')
+})
+
+test('fmtWhen and msToIso never produce NaN text or throw', () => {
+  assert.equal(t.fmtWhen('not a date'), '')
+  assert.equal(t.msToIso(1e20), null)
+  assert.match(t.msToIso(Date.now()), /^\d{4}-/)
+})
+
+test('Claude Code: only the session and all-model week stop the login', () => {
+  assert.equal(t.windowScope({ label: 'Current session' }, CC), 'account')
+  assert.equal(t.windowScope({ label: 'Current week' }, CC), 'account')
+  assert.equal(t.windowScope({ label: 'Fable week', scope: 'account' }, CC), 'model')
+  assert.equal(t.windowScope({ label: 'Opus week', scope: 'model' }, 'anthropic'), 'model')
+  assert.equal(t.windowScope({ label: 'Session' }, 'openai-codex'), 'account')
+  const ws = [{ label: 'Current session', used_percent: 10 }, { label: 'Fable week', used_percent: 100, scope: 'account' }]
+  assert.equal(t.isLimited(ws, CC), false)
+  // single login path
+  const [r] = t.joinUsage({ accounts: [row('cc:login', '', { login: true })] }, { providers: [{ slug: CC, usage: { windows: ws } }] }, CC)
+  assert.equal(r.state, 'ready')
+  // pooled path: core says limited because of the model cap; the plugin corrects it
+  const pooled = t.joinUsage({ accounts: [row('cc:a', 'A')] },
+    { providers: [{ slug: CC, usage: { accounts: [{ label: 'A', windows: ws, state: 'limited', resets_at: iso(D) }] } }] }, CC)
+  assert.equal(pooled[0].state, 'ready')
+})
+
+test('one Codex account under two labels: the leftover row is a duplicate, no false switch warning', () => {
+  const section = { ok: true, strategy: 'fill_first', accounts: [row('c:1', 'Work', { is_default: true }), row('c:2', 'me@example.com')] }
+  const options = { providers: [{ slug: 'openai-codex', usage: { accounts: [{ label: 'Work', state: 'limited', windows: [{ label: 'Session', used_percent: 100, resets_at: iso(H) }], resets_at: iso(H) }] } }] }
+  const rows = t.joinUsage(section, options, 'openai-codex')
+  assert.equal(rows[1].duplicate, true)
+  const view = t.sectionView({ codex: section }, options, 'codex')
+  const warns = t.fallbackWarnings({ codex: view })
+  assert.ok(!warns.some(w => /moves to me@example.com/.test(w.message)))
+})
+
+test('an API-key row is never turned into a duplicate', () => {
+  const section = { accounts: [row('a:1', 'Main'), row('a:env', 'env:ANTHROPIC_API_KEY', { api_key: true })] }
+  const options = { providers: [{ slug: 'anthropic', usage: { accounts: [{ label: 'Main', state: 'ready', windows: [] }] } }] }
+  assert.equal(t.joinUsage(section, options, 'anthropic')[1].duplicate, undefined)
+})
+
+test('single account: a pool cooldown (row.limit) marks it limited with its reset time', () => {
+  const reset = iso(3 * H)
+  const [r] = t.joinUsage({ accounts: [row('a:1', 'Main')] },
+    { providers: [{ slug: 'anthropic', limit: { scope: 'account', resets_at: reset }, usage: { windows: [{ label: 'Current week', used_percent: 40 }] } }] }, 'anthropic')
+  assert.equal(r.state, 'limited')
+  assert.equal(r.resets_at, reset)
+  const [r2] = t.joinUsage({ accounts: [row('a:1', 'Main')] },
+    { providers: [{ slug: 'anthropic', usage: { windows: [{ label: 'Current session', used_percent: 100, resets_at: reset }] } }] }, 'anthropic')
+  assert.equal(r2.state, 'limited')
+  assert.equal(r2.resets_at, reset)
+})
+
+test('a Free-plan 30-day "Session" window keeps the name Monthly in its last week and last hours', () => {
+  const resetMs = Date.now() + 20 * D
+  const w = { label: 'Session', used_percent: 30, resets_at: new Date(resetMs).toISOString() }
+  assert.equal(t.fixWindow(w, 'codex:free').label, 'Monthly')
+  // same reset seen later (a few seconds of drift), now under 5 hours away: still Monthly
+  const later = { ...w, resets_at: new Date(resetMs + 5000).toISOString() }
+  const realNow = Date.now
+  Date.now = () => resetMs - 2 * H
+  try {
+    assert.equal(t.fixWindow(later, 'codex:free').label, 'Monthly')
+    assert.equal(t.fixWindow(later, 'codex:other').label, 'Session')  // another account: a real 5h window
+  } finally { Date.now = realNow }
+})
+
+test('polling: fast while the backend is loading, normal otherwise', () => {
+  assert.equal(t.pollMs({ state: { data: { nous: { loading: true }, poll_seconds: 300 } } }), 4000)
+  assert.equal(t.pollMs({ state: { data: { api: { keys: [{ loading: true }] } } } }), 4000)
+  assert.equal(t.pollMs({ state: { data: { poll_seconds: 300 } } }), 300_000)
+  assert.equal(t.anyLoading(null), false)
+})
+
+test('rowsWaiting: only shown, live rows with no windows yet', () => {
+  assert.equal(t.rowsWaiting({ codex: { accounts: [{ enabled: true, state: 'unknown', windows: [] }] } }), true)
+  assert.equal(t.rowsWaiting({ codex: { accounts: [{ enabled: true, state: 'ready', windows: [{}] }] } }), false)
+  assert.equal(t.rowsWaiting({ codex: { accounts: [{ enabled: true, state: 'unknown', windows: [], api_key: true }] } }), false)
+  assert.equal(t.rowsWaiting({ codex: { accounts: [{ enabled: false, state: 'unknown', windows: [] }] } }), false)
+})
+
+test('poolOrder: default, in-use and next fallback skip limited and duplicate rows', () => {
+  const rows = [
+    { key: 'a', name: 'A', state: 'limited', resets_at: iso(H) },
+    { key: 'b', name: 'B', state: 'ready', duplicate: true },
+    { key: 'c', name: 'C', state: 'ready' }
+  ]
+  const o = t.poolOrder(rows, 'fill_first')
+  assert.equal(o.default_name, 'A')
+  assert.equal(o.in_use_name, 'C')
+  assert.equal(o.fallback_active, true)
+  assert.equal(o.all_out, false)
+})

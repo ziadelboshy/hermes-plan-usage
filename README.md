@@ -1,12 +1,12 @@
 # Plan Usage
 
 A [Hermes Agent](https://github.com/NousResearch/hermes-agent) desktop plugin that puts your plan
-usage in the status bar: every Claude and ChatGPT/Codex account Hermes can fall back to, Nous Portal
-credits, and month-to-date API spend, in one row of chips.
+usage in the status bar: every Claude, ChatGPT/Codex and Claude Code account Hermes can use, your Nous
+Portal plan limits (or credits on older plans), and month-to-date API spend, in one row of chips.
 
 | Chip | Source | Shows |
 |---|---|---|
-| **Nous** | your signed-in Nous Portal account, through Hermes | total usable credits (subscription + top-up), plan windows on usage-window plans, a red dot when paid access is paused |
+| **Nous** | your signed-in Nous Portal account, through Hermes | usage-window plans (Plus/Super/Ultra since Nov 2026): % used of the daily, weekly, monthly and large-model limits, plus the top-up balance when there is one. Older credit plans: total usable credits (subscription + top-up). A red dot when paid access is paused or every limit is used up with no credit fallback |
 | **ChatGPT / Codex**, one per account | every `openai-codex` account in Hermes's credential pool | plan windows % used (5-hour, weekly; a Free plan's 30-day window shows as monthly) and reset times |
 | **Claude**, one per account | every `anthropic` account in Hermes's credential pool | 5-hour session and weekly % used, reset times |
 | **Claude Code**, one per login | the `claude-subscription-directsdk-experimental` provider plugin: each pooled login, or with no pool the one login its `claude_config_dir` setting selects (for example a Team seat) | 5-hour session and weekly % used, reset times |
@@ -101,12 +101,17 @@ hermes auth remove anthropic "Work"          # index, entry id or exact label
 
 **Requests the plugin asks Hermes to make** (Hermes holds the credential and makes the request)
 
-- Nous Portal credits: `agent.account_usage.build_credits_view`, at most once every 5 minutes.
+- Nous Portal credits and status lines: `agent.account_usage.build_credits_view`, at most once every 5 minutes
+  (2 minutes after a failure).
+  Usage-window gauges come from `model.options` (`plan_usage`), like the other plan windows.
   Hermes calls your Nous Portal (`portal.nousresearch.com` by default) with its own sign-in.
 - Usage windows: the desktop half calls the gateway's `model.options` RPC once per poll, the same
   call the model picker makes. It returns Hermes's cached per-account usage. Hermes may refresh that
   cache in the background from the Anthropic and ChatGPT usage endpoints, as it does when you open
-  the model picker. The plugin never receives a subscription token.
+  the model picker. Each call also starts Hermes's own background pricing warm-up, so on a Nous
+  usage-window plan Hermes may read your Portal account about once per poll (it caches it for 60 s),
+  and it may probe a configured custom endpoint. The plugin never receives a subscription token.
+  Polling is capped at 10 minutes because Hermes stops showing usage older than 15 minutes.
 
 **What it reads**
 
@@ -154,7 +159,7 @@ sent to the desktop, logged or stored by the plugin.
   spawns nothing, reads no CLI login, and is not tied to one OS.
 - **ai-usage-tracker** and **limits-monitor**: quota windows for many providers in a page or pane.
   Plan Usage stays in the status bar and adds what they do not show: month-to-date API spend from
-  the Anthropic and OpenAI organization cost reports, Nous Portal credits next to your
+  the Anthropic and OpenAI organization cost reports, Nous Portal plan limits or credits next to your
   subscriptions, and per-account names, a default star and fallback warnings for Hermes's
   credential pool.
 
@@ -169,7 +174,10 @@ sent to the desktop, logged or stored by the plugin.
   label. Plan Usage matches the two by label in pool order, so several credentials of one ChatGPT
   account show as one chip, and two different accounts with the same label show in pool order.
   Give each account its own label (`--label`) to keep them apart.
-- An account whose limits Hermes has not fetched yet shows as `Name …` until the next poll.
+- An account whose limits Hermes has not fetched yet shows as `Name …` for a few seconds; the bar
+  re-asks every few seconds while anything is still loading.
+- A Claude Code login that is signed out shows as signed out only with a Hermes core that reports
+  it (newer than v1.0.0); on v1.0.0 it shows "no usage data yet".
 - Names and switches for accounts Hermes found itself are keyed by where Hermes found them
   (`claude_code`, `hermes_pkce`, `env:NAME`), because Hermes gives those rows a new id on each load
   in a named profile. Logging into a different account through the same route keeps the old name.
@@ -192,7 +200,7 @@ are faked) and need only `pytest` (plus Node 20.6+ for the JS warning tests):
 
 ```bash
 python -m pytest -q
-node --import ./tests/js/register.mjs --test tests/js/warnings.test.mjs tests/js/profile.test.mjs   # Node 20.6+
+node --import ./tests/js/register.mjs --test tests/js/warnings.test.mjs tests/js/profile.test.mjs tests/js/nous.test.mjs tests/js/chips.test.mjs   # Node 20.6+
 ```
 
 They also pass with a Hermes checkout on `PYTHONPATH`. Validate the package the way the catalog

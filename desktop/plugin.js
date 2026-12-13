@@ -1,11 +1,11 @@
 /**
- * Plan Usage: status-bar chips for Claude / ChatGPT (Codex) plan windows per pooled account,
- * Nous Portal credits and Admin-key API spend.
+ * Plan Usage: status-bar chips for Claude / ChatGPT (Codex) / Claude Code plan windows per pooled
+ * account, Nous Portal plan limits (usage-window plans) or credits (older plans), and Admin-key API spend.
  *
  * Where the numbers come from:
  *   - usage windows: the gateway's `model.options` RPC (host.request), i.e. Hermes core's own
  *     per-account usage cache. This plugin never sees a subscription token.
- *   - account names / order / default, Nous credits, API spend: this package's backend
+ *   - account names / order / default, Nous plan lines and credits, API spend: this package's backend
  *     (ctx.rest -> /api/plugins/plan-usage/*).
  * Preferences live on the plugin's own page under Settings -> Plugins -> Plan Usage
  * (ctx.registerSettingsPage); the Admin-key form is its "Agent settings" sub-page.
@@ -68,11 +68,30 @@ function fmtReset(iso) {
 }
 
 function fmtWhen(iso) {
-  if (!iso) return ''
-  const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000))
+  const t = iso ? Date.parse(iso) : NaN
+  if (!Number.isFinite(t)) return ''
+  const s = Math.max(0, Math.round((Date.now() - t) / 1000))
   if (s < 90) return 'just now'
   if (s < 3600) return `${Math.round(s / 60)}m ago`
   return `${Math.round(s / 3600)}h ago`
+}
+
+/** Whole percent used, same rule as Hermes core and the Portal: floor, any sliver reads "<1%", and
+ *  "100%" only once the limit is actually used up (99.6% shows 99%). */
+function fmtPct(used) {
+  const v = Number(used)
+  if (!Number.isFinite(v) || v <= 0) return '0%'
+  // Basis points rounded to 6 decimals first (core's format_percent_used): 1 - 0.9 must not floor to 9%.
+  const bp = Math.floor(Math.round(Math.min(100, v) * 100 * 1e6) / 1e6)
+  if (bp <= 0) return '0%'
+  if (bp < 100) return '<1%'
+  return `${Math.floor(bp / 100)}%`
+}
+
+/** Epoch ms -> ISO, or null for a value Date cannot represent (toISOString would throw). */
+function msToIso(ms) {
+  const d = new Date(Number(ms))
+  return Number.isFinite(d.getTime()) ? d.toISOString() : null
 }
 
 function money(v) {
@@ -82,22 +101,38 @@ function money(v) {
 function shortLabel(label) {
   const l = String(label || '').toLowerCase()
   if (l.includes('session') || l.includes('5h') || l.includes('5-hour') || l.includes('hour')) return '5h'
+  if (l.includes('large')) return 'large'  // before 'month': "Large models (monthly)"
+  if (l.includes('top')) return 'top'
   if (l.includes('week')) return 'wk'
   if (l.includes('month')) return 'mo'
-  if (l.includes('day')) return 'day'
-  if (l.includes('large') || l.includes('top')) return 'top'
+  if (l.includes('day') || l.includes('daily')) return 'day'
   return String(label || '').slice(0, 4)
 }
 
 // Hermes names Codex windows by length but only knows 5h and 7d; a ChatGPT Free account's 30-day
-// window falls back to the positional "Session" label. A window whose reset is more than 5h away
-// cannot be a 5-hour window, so it is renamed Monthly (Free plan, or a reset over a week away) or Weekly.
-function fixWindow(plan, w) {
+// window falls back to the positional "Session" label, and the wire carries no plan name. A window
+// whose reset is more than 5h away cannot be a 5-hour window, so it is renamed Monthly (reset over a
+// week away) or Weekly. Once a reset over a week away is seen for an account, that reset time keeps
+// the name Monthly in its last week and last 5 hours too, so the label (and warning ids) never flip.
+const _monthlyResets = new Map()  // `${accountKey}|${label}` -> reset ms
+
+function fixWindow(w, accountKey = '') {
   const low = String(w.label || '').toLowerCase()
-  const secs = w.resets_at ? (Date.parse(w.resets_at) - Date.now()) / 1000 : NaN
-  if ((low.includes('session') || low.includes('5h') || low.includes('5-hour')) && secs > 5 * 3600 + 600) {
-    const label = (String(plan || '').toLowerCase() === 'free' || secs > 7 * 86400 + 3600) ? 'Monthly' : 'Weekly'
-    return { ...w, label, short: shortLabel(label) }
+  const t = w.resets_at ? Date.parse(w.resets_at) : NaN
+  const secs = (t - Date.now()) / 1000
+  if ((low.includes('session') || low.includes('5h') || low.includes('5-hour')) && Number.isFinite(t)) {
+    const mem = `${accountKey}|${low}`
+    const seen = _monthlyResets.get(mem)
+    let label = null
+    if (secs > 7 * 86400 + 3600) {
+      _monthlyResets.set(mem, t)
+      label = 'Monthly'
+    } else if (Number.isFinite(seen) && Math.abs(seen - t) < SAME_WINDOW_MS) {
+      label = 'Monthly'
+    } else if (secs > 5 * 3600 + 600) {
+      label = 'Weekly'
+    }
+    if (label) return { ...w, label, short: shortLabel(label) }
   }
   return w.short ? w : { ...w, short: shortLabel(w.label) }
 }
@@ -114,8 +149,25 @@ function providerRow(options, slug) {
   return (options?.providers || []).find(p => p && p.slug === slug) || null
 }
 
-function isLimited(windows) {
-  return windows.some(w => (w.scope || 'account') === 'account' && Number(w.used_percent) >= 100)
+// The Claude Code provider builds every window without a scope, so core's default "account" lands on
+// its per-model weekly caps too ("Fable week"). Only its session and all-model week stop the account.
+const CLAUDE_CODE_ACCOUNT = /^current (session|week)$/i
+
+/** Does a full window stop the whole account ("account"), or only some models ("model")? */
+function windowScope(w, slug) {
+  if (slug === CLAUDE_CODE) return CLAUDE_CODE_ACCOUNT.test(String(w?.label || '').trim()) ? 'account' : 'model'
+  return w?.scope || 'account'
+}
+
+function isLimited(windows, slug) {
+  return windows.some(w => windowScope(w, slug) === 'account' && Number(w.used_percent) >= 100)
+}
+
+/** Latest reset among the full account windows: when the account is usable again. */
+function limitedUntil(windows, slug) {
+  const ts = windows.filter(w => windowScope(w, slug) === 'account' && Number(w.used_percent) >= 100)
+    .map(w => Date.parse(w.resets_at)).filter(Number.isFinite)
+  return ts.length ? new Date(Math.max(...ts)).toISOString() : null
 }
 
 /**
@@ -123,22 +175,25 @@ function isLimited(windows) {
  * `usage.accounts` in pool order (one row per account, several credentials of one Codex account
  * merged), each with the entry's label; a single-account provider carries `usage.windows`.
  * Rows are matched by label in order; a pool row whose label was already consumed by a merged
- * account is marked `duplicate` and hidden, so one account shows once.
+ * account is marked `duplicate` and hidden, so one account shows once. When every usage account is
+ * matched and live plan rows are left over, core merged them under another label: also duplicates.
  */
 function joinUsage(section, options, slug) {
   const rows = (section?.accounts || []).map(r => ({ ...r, windows: [], state: r.dead ? 'unavailable' : 'unknown', resets_at: null }))
   const prow = providerRow(options, slug)
-  // A provider's own login (not a pool entry, e.g. Claude Code's config dir) is signed out when
-  // model.options says the provider is not authenticated.
+  // A provider's own login (not a pool entry, e.g. Claude Code's config dir) is signed out (or, on newer
+  // cores, cannot be verified) when model.options says the provider is not authenticated.
   if (prow && prow.authenticated === false) for (const r of rows) if (r.login) r.state = 'unavailable'
   const usage = prow?.usage
   if (!usage) return rows
   if (Array.isArray(usage.accounts) && usage.accounts.length) {
     const used = new Set()
+    const leftover = []
     for (const row of rows) {
       const idx = usage.accounts.findIndex((a, i) => !used.has(i) && String(a.label || '') === row.pool_label)
       if (idx < 0) {
         if (usage.accounts.some((a, i) => used.has(i) && String(a.label || '') === row.pool_label)) row.duplicate = true
+        else leftover.push(row)
         continue
       }
       used.add(idx)
@@ -146,13 +201,30 @@ function joinUsage(section, options, slug) {
       row.windows = Array.isArray(acc.windows) ? acc.windows : []
       row.state = acc.state || row.state
       row.resets_at = acc.resets_at || null
+      // Core marks a row limited from any full "account" window; for Claude Code that includes per-model
+      // weekly caps (see windowScope), which leave the login usable.
+      if (slug === CLAUDE_CODE && row.state === 'limited' && row.windows.length && !isLimited(row.windows, slug)) {
+        row.state = 'ready'
+        row.resets_at = null
+      }
+    }
+    if (used.size === usage.accounts.length) {
+      for (const row of leftover) if (!row.dead && !row.api_key && row.state !== 'unavailable') row.duplicate = true
     }
     return rows
   }
   const live = rows.filter(r => !r.dead && r.state !== 'unavailable')
-  if (live.length === 1 && Array.isArray(usage.windows) && usage.windows.length) {
-    live[0].windows = usage.windows
-    live[0].state = isLimited(usage.windows) ? 'limited' : 'ready'
+  if (live.length === 1) {
+    const ws = Array.isArray(usage.windows) ? usage.windows : []
+    const limit = prow.limit && prow.limit.scope === 'account' ? prow.limit : null  // pool cooldown (core _apply_limits)
+    if (ws.length) {
+      live[0].windows = ws
+      live[0].state = isLimited(ws, slug) || limit ? 'limited' : 'ready'
+      live[0].resets_at = limit?.resets_at || limitedUntil(ws, slug)
+    } else if (limit) {
+      live[0].state = 'limited'
+      live[0].resets_at = limit.resets_at || null
+    }
   }
   return rows
 }
@@ -232,63 +304,116 @@ function tipLines(lines) {
   })
 }
 
-function accountChip(acc, family) {
-  const ws = (acc.windows || []).map(w => fixWindow(null, w))
+function accountChip(acc, family, slug) {
+  const ws = (acc.windows || []).map(w => fixWindow(w, acc.key))
   if (!ws.length) {
     const why = {
-      unknown: 'no usage data from Hermes yet',
-      unavailable: acc.login ? 'signed out — sign in to Claude Code again (claude auth login)' : 'signed out — sign in again with hermes auth add',
+      unknown: acc.usage_error || 'no usage data from Hermes yet',
+      unavailable: acc.login ? 'signed out or not verifiable — sign in to Claude Code again (claude auth login)' : 'signed out — sign in again with hermes auth add',
       limited: `limit reached${acc.resets_at ? ` · ${fmtReset(acc.resets_at)}` : ''}`
     }[acc.state] || acc.state
     return jsx(Chip, { key: acc.key, tone: acc.state === 'unavailable' || acc.state === 'limited' ? 'bad' : 'muted', text: `${acc.name} …`,
       tip: tipLines([`${acc.name} (${family})`, why, CHIP_HINT]) })
   }
-  const maxUsed = Math.max(...ws.map(w => Number(w.used_percent) || 0))
-  const text = `${acc.name} ${ws.map(w => `${w.short || shortLabel(w.label)} ${Math.round(w.used_percent)}%`).join(' · ')}`
+  // Chip text: the windows that stop the whole account ("5h · wk"). Per-model caps (Opus week, Sonnet
+  // week, ...) would all read "wk", so they stay in the tooltip and only colour the dot amber when full.
+  const acct = ws.filter(w => windowScope(w, slug) === 'account')
+  const inText = acct.length ? acct : ws
+  const maxUsed = Math.max(...inText.map(w => Number(w.used_percent) || 0))
+  const modelFull = ws.some(w => windowScope(w, slug) !== 'account' && Number(w.used_percent) >= 100)
+  const text = `${acc.name} ${inText.map(w => `${w.short || shortLabel(w.label)} ${fmtPct(w.used_percent)}`).join(' · ')}`
   const lines = [
     `${acc.name} — ${family}`,
-    ...ws.map(w => `${w.label}: ${Math.round(w.used_percent)}% used, ${Math.max(0, 100 - Math.round(w.used_percent))}% left${w.resets_at ? ` · ${fmtReset(w.resets_at)}` : ''}`),
-    acc.state === 'limited' ? 'Limit reached' : null,
+    ...ws.map(w => `${w.label}: ${fmtPct(w.used_percent)} used${w.resets_at ? ` · ${fmtReset(w.resets_at)}` : ''}`),
+    acc.state === 'limited' ? `Limit reached${acc.resets_at ? ` · ${fmtReset(acc.resets_at)}` : ''}` : null,
     // A provider's own login is not a fallback pool: Hermes uses it only in chats on that provider.
     acc.login ? `Used by chats on the ${CLAUDE_CODE} provider` :
     acc.is_default && acc.in_use ? 'Default — Hermes is using this account' : acc.is_default ? 'Default — out for now, Hermes is using a fallback' : acc.in_use ? 'In use as fallback' : null,
     CHIP_HINT
   ]
-  return jsx(Chip, { key: acc.key, tone: acc.state === 'limited' ? 'bad' : toneForUsed(maxUsed), text, tip: tipLines(lines) })
+  let tone = acc.state === 'limited' ? 'bad' : toneForUsed(maxUsed)
+  if (tone === 'good' && modelFull) tone = 'warn'
+  return jsx(Chip, { key: acc.key, tone, text, tip: tipLines(lines) })
 }
 
-const GAUGE_WORDS = { day: 'Daily', week: 'Weekly', month: 'Monthly', top_tier: 'Large models' }
+const GAUGE_WORDS = { day: 'Daily', week: 'Weekly', month: 'Monthly', top_tier: 'Large models (monthly)' }
+const GAUGE_SHORT = { day: 'day', week: 'wk', month: 'mo', top_tier: 'large' }
 
-/** Nous usage-window plans: gauges from model.options' `plan_usage` (left_fraction -> % used). */
-function nousWindows(options) {
+/** Nous usage-window plans (Plus/Super/Ultra since Nov 2026: included usage with daily/weekly/monthly
+ * limits, no monthly credits): gauges from model.options' `plan_usage` (left_fraction -> % used). */
+function nousWindows(options, n = null) {
   const plan = providerRow(options, 'nous')?.plan_usage
   const out = []
   for (const g of plan?.gauges || []) {
     const left = Number(g.left_fraction)
     if (!Number.isFinite(left)) continue
     const label = GAUGE_WORDS[g.label] || g.title || String(g.label || '')
-    out.push({ label, short: shortLabel(label), used_percent: Math.max(0, Math.min(100, (1 - left) * 100)),
-      resets_at: g.resets_at_ms ? new Date(g.resets_at_ms).toISOString() : null })
+    out.push({ label, short: GAUGE_SHORT[g.label] || shortLabel(label), scope: g.scope || 'all',
+      used_percent: Math.max(0, Math.min(100, (1 - left) * 100)),
+      resets_at: g.resets_at_ms ? msToIso(g.resets_at_ms) : null })
   }
-  return { plan: plan?.plan || null, windows: out }
+  // model.options has no plan_usage until the gateway has a Portal snapshot (cold start, empty Nous
+  // catalog, an older gateway): use the rows the backend parsed from Hermes's own /billing lines.
+  if (!out.length && Array.isArray(n?.windows)) {
+    for (const w of n.windows) {
+      const used = Number(w?.used_percent)
+      if (!Number.isFinite(used)) continue
+      const label = String(w.label || '')
+      out.push({ label, short: shortLabel(label), scope: w.scope || 'all', used_percent: Math.max(0, Math.min(100, used)),
+        resets_at: null, reset_text: w.reset_text || null })
+    }
+  }
+  return { plan: plan?.plan || null, windows: out, paused: !!plan?.paused_reason, creditsPay: plan?.credits_pay ?? null }
+}
+
+/**
+ * Pure: the Nous chip's tone, text and tooltip lines.
+ * - Usage-window plan: the gauges are the plan; top-up credits are only an overflow balance, so a $0
+ *   top-up is normal and never colours the chip. A full large-model gauge only stops large models: warn.
+ * - Credit plan (older subscriptions, top-up only, Free): the dollar balance, warn under $1.
+ * - Never signed in to Nous (API-key or non-Nous user): no chip (null).
+ */
+function nousChipModel(n, options) {
+  if (!n || n.loading) return { tone: 'muted', text: 'Nous …', lines: ['Nous Portal', 'loading…'] }
+  if (!n.ok && n.signed_out) return null
+  if (!n.ok) return { tone: 'bad', text: 'Nous !', lines: ['Nous Portal', n.error || 'unavailable'] }
+  const { plan, windows: ws, paused, creditsPay } = nousWindows(options, n)
+  const extra = (n.lines || []).filter(Boolean)
+  const hasStatus = extra.some(l => /^\s*Status:/i.test(l))
+  const tail = [
+    ...extra,
+    n.depleted && !hasStatus ? 'Paid access paused — top up in the Portal' : null,
+    n.fetched_at ? `Updated ${fmtWhen(n.fetched_at)}` : null
+  ]
+  const topup = typeof n.topup_usd === 'number' && Number.isFinite(n.topup_usd) ? n.topup_usd : null
+  if (ws.length || n.usage_window) {
+    const all = ws.filter(w => w.scope !== 'top_tier')
+    const allUsed = all.length ? Math.max(...all.map(w => w.used_percent)) : 0
+    const topFull = ws.some(w => w.scope === 'top_tier' && w.used_percent >= 100)
+    let tone = paused ? 'warn' : toneForUsed(allUsed)
+    if (tone === 'good' && topFull) tone = 'warn'
+    // Hermes is stopped: a limit that stops every model is used up (or included usage is paused) and
+    // nothing can pay past it (keep-going off, or no top-up), or paid access itself is paused.
+    if (((allUsed >= 100 || paused) && creditsPay === false) || n.depleted) tone = 'bad'
+    const gauges = ws.map(w => `${w.short} ${fmtPct(w.used_percent)}`).join(' · ')
+    const text = `Nous${gauges ? ` ${gauges}` : ''}${topup ? ` · ${money(topup)}` : ''}`
+    const lines = [
+      `Nous Portal${plan ? ` (${plan})` : ''} · included usage`,
+      ...ws.map(w => `${w.label}: ${fmtPct(w.used_percent)} used${w.resets_at ? ` · ${fmtReset(w.resets_at)}` : w.reset_text ? ` · ${w.reset_text}` : ''}`),
+      ...tail
+    ]
+    return { tone, text, lines }
+  }
+  const tone = n.depleted ? 'bad' : (typeof n.total_usd === 'number' && n.total_usd < 1) ? 'warn' : 'good'
+  return { tone, text: `Nous ${money(n.total_usd)}`, lines: [`Nous Portal${plan ? ` (${plan})` : ''} · credits`, ...tail] }
 }
 
 function nousChip(n, options) {
-  if (!n || n.loading) return jsx(Chip, { key: 'nous', tone: 'muted', text: 'Nous …', tip: tipLines(['Nous Portal', 'loading…']) })
-  if (!n.ok) return jsx(Chip, { key: 'nous', tone: 'bad', text: 'Nous !', tip: tipLines(['Nous Portal', n.error || 'unavailable']) })
-  const { plan, windows: ws } = nousWindows(options)
-  const maxUsed = ws.length ? Math.max(...ws.map(w => w.used_percent)) : 0
-  const tone = n.depleted ? 'bad' : (typeof n.total_usd === 'number' && n.total_usd < 1) ? 'warn' : toneForUsed(maxUsed)
-  const text = `Nous ${money(n.total_usd)}${ws.length ? ` · ${ws.map(w => `${w.short} ${Math.round(w.used_percent)}%`).join(' · ')}` : ''}`
-  const lines = [
-    `Nous Portal${plan ? ` (${plan})` : ''}`,
-    ...ws.map(w => `${w.label}: ${Math.round(w.used_percent)}% used${w.resets_at ? ` · ${fmtReset(w.resets_at)}` : ''}`),
-    ...(n.lines || []),
-    n.depleted ? 'Paid access paused — top up in the Portal' : null,
-    n.fetched_at ? `Updated ${fmtWhen(n.fetched_at)}` : null,
-    CHIP_HINT
-  ]
-  return jsx(Chip, { key: 'nous', tone, text, tip: tipLines(lines) })
+  const model = nousChipModel(n, options)
+  if (!model) return null
+  const { tone, text, lines } = model
+  const ready = n && !n.loading && n.ok
+  return jsx(Chip, { key: 'nous', tone, text, tip: tipLines(ready ? [...lines, CHIP_HINT] : lines) })
 }
 
 function apiChip(k) {
@@ -363,14 +488,14 @@ function fallbackWarnings(views, { nearLimit = false } = {}) {
     if (!nearLimit) continue  // "almost out" pop-ups are opt-in; the chips already show it
     const def = (sec.accounts || []).find(a => a.is_default)
     if (!def) continue
-    const hot = (def.windows || []).map(w => fixWindow(null, w))
-      .filter(w => (w.scope || 'account') === 'account' && w.used_percent >= WARN_AT)
+    const hot = (def.windows || []).map(w => fixWindow(w, def.key))
+      .filter(w => windowScope(w, SLUG[key]) === 'account' && w.used_percent >= WARN_AT)
       .sort((a, b) => b.used_percent - a.used_percent)[0]
     if (!hot) continue
     out.push({
       id: warnMark(`near:${key}:${def.name}:${hot.label}`, hot.resets_at),
       kind: 'warning', persistent: true, title: `${family}: ${def.name} almost out`,
-      message: `${def.name} is at ${Math.round(hot.used_percent)}% of its ${hot.label.toLowerCase()} limit. ` +
+      message: `${def.name} is at ${fmtPct(hot.used_percent)} of its ${hot.label.toLowerCase()} limit. ` +
         (order.next_name
           ? `Hermes will move to ${order.next_name} when it runs out.`
           : `There's no other ${family} account, so Hermes will stop using ${family} until its limit ${hot.resets_at ? fmtReset(hot.resets_at) : 'resets'}.`)
@@ -388,40 +513,72 @@ function useFallbackWarnings(views, ready, data, options) {
   }, [data, options, ready])  // views is derived from data + options
 }
 
-function pollMs(q) {
-  return Math.max(60, Number(q?.state?.data?.poll_seconds) || 120) * 1000
+const LOADING_POLL_MS = 4_000
+const USAGE_RETRY_MS = 10_000
+const USAGE_RETRIES = 3
+
+/** Pure: is any backend section still on its first fetch? */
+function anyLoading(data) {
+  return !!(data?.nous?.loading || (data?.api?.keys || []).some(k => k.loading))
 }
+
+function pollMs(q) {
+  const data = q?.state?.data
+  // The first /status only starts the background fetches: re-ask soon instead of a whole poll later.
+  if (anyLoading(data)) return LOADING_POLL_MS
+  return Math.max(60, Number(data?.poll_seconds) || 120) * 1000
+}
+
+/** Pure: shown pool rows Hermes had no windows for. Core serves a stale snapshot without windows and
+ *  refreshes it only after answering, so a quick second ask usually has them. */
+function rowsWaiting(views) {
+  return POOL_SECTIONS.some(k => (views[k]?.accounts || []).some(a => a.enabled && !a.duplicate && !a.api_key && !a.dead &&
+    a.state === 'unknown' && !(a.windows || []).length))
+}
+
+let _usageRetries = 0
 
 function StatusGroup() {
   const profile = useProfile()
   const { data, error } = useQuery({ queryKey: scoped(STATUS_KEY, profile), queryFn: () => _rest('/status'), refetchInterval: pollMs, staleTime: 20_000 })
   const wantsUsage = !!(data && (data.claude || data.codex || data.claude_code || data.nous))
   const pollSeconds = Math.max(60, Number(data?.poll_seconds) || 120)
-  const { data: options, isFetched } = useQuery({
+  const [waiting, setWaiting] = useState(false)
+  const { data: options, isFetched, error: usageError, dataUpdatedAt } = useQuery({
     queryKey: scoped(USAGE_KEY, profile),
     queryFn: () => host.request('model.options', {}),
     enabled: wantsUsage,
-    refetchInterval: pollSeconds * 1000,
+    // At most USAGE_RETRIES quick re-asks while rows lack windows, then back to the normal poll.
+    refetchInterval: waiting && _usageRetries < USAGE_RETRIES ? USAGE_RETRY_MS : pollSeconds * 1000,
     refetchOnWindowFocus: false,
     staleTime: 20_000
   })
   const views = Object.fromEntries(POOL_SECTIONS.map(key => [key, sectionView(data, options, key)]))
+  const nowWaiting = !!options && rowsWaiting(views)
+  useEffect(() => {
+    _usageRetries = nowWaiting ? _usageRetries + 1 : 0
+    setWaiting(nowWaiting)
+  }, [nowWaiting, dataUpdatedAt])
   useFallbackWarnings(views, !!data && isFetched, data, options)
   if (error && !data) {
     return jsx(Chip, { tone: 'muted', text: 'Plan usage off', tip: tipLines(['Plan Usage backend not reachable',
       'Enable it with: hermes plugins enable plan-usage, then restart Hermes']) })
   }
   if (!data) return null
+  const usageMsg = usageError && !options ? `Hermes did not answer the usage request (${usageError?.message || usageError})` : null
   const chips = []
   // API-key rows (e.g. env:ANTHROPIC_API_KEY) never have plan windows: no chip, but they still
   // count for the default / fallback order above.
   const shown = acc => acc.enabled && !acc.duplicate && !acc.api_key
-  if (data.nous) chips.push(nousChip(data.nous, options))
+  if (data.nous) {
+    const chip = nousChip(data.nous, options)
+    if (chip) chips.push(chip)
+  }
   for (const key of POOL_SECTIONS) {
     const view = views[key]
     if (!view) continue
     if (!view.ok) chips.push(jsx(Chip, { key: `${key}-err`, tone: 'bad', text: `${FAMILY[key].split(' /')[0]} !`, tip: tipLines([FAMILY[key], view.error]) }))
-    chips.push(...view.accounts.filter(shown).map(a => accountChip(a, FAMILY[key])))
+    chips.push(...view.accounts.filter(shown).map(a => accountChip(usageMsg && a.state === 'unknown' ? { ...a, usage_error: usageMsg } : a, FAMILY[key], SLUG[key])))
   }
   if (data.api) chips.push(...(data.api.keys || []).map(apiChip))
   return jsx(Fragment, { children: chips })
@@ -433,7 +590,7 @@ const SECTION_META = {
   claude: { title: 'Claude', sub: 'Plan windows for each Claude account in Hermes' },
   codex: { title: 'ChatGPT / Codex', sub: 'Plan windows for each ChatGPT account in Hermes' },
   claude_code: { title: 'Claude Code (subscription)', sub: `Plan windows for the Claude login the ${CLAUDE_CODE} provider uses` },
-  nous: { title: 'Nous Portal', sub: 'Subscription and top-up credits' },
+  nous: { title: 'Nous Portal', sub: 'Plan limits (daily, weekly, monthly) on current plans, credits on older plans, and your top-up balance' },
   api: { title: 'API spend', sub: 'Month-to-date (UTC) spend from Anthropic / OpenAI Admin keys' }
 }
 
@@ -575,7 +732,7 @@ function SettingsPage() {
     className: 'grid gap-1',
     children: [
       jsx('div', { className: 'pb-2 text-xs text-(--ui-text-tertiary)',
-        children: 'Choose what shows in the status bar. Settings are saved for the current Hermes profile; no secrets are stored here.' }),
+        children: 'Choose what shows in the status bar. These settings are shared by every Hermes profile; no secrets are stored here.' }),
       section('nous'),
       section('codex', accountRows('codex')),
       section('claude', accountRows('claude')),
@@ -587,8 +744,8 @@ function SettingsPage() {
         checked: !!draft.warn_near_limit, onChange: v => set(d => { d.warn_near_limit = !!v })
       }),
       jsx(ListRow, {
-        title: 'Refresh', description: 'How often the status bar asks for new numbers (60–1800 seconds).',
-        action: jsx(Input, { className: 'w-24', type: 'number', min: 60, max: 1800, value: draft.poll_seconds, 'aria-label': 'Poll interval in seconds',
+        title: 'Refresh', description: 'How often the status bar asks for new numbers (60–600 seconds; Hermes hides usage older than 15 minutes).',
+        action: jsx(Input, { className: 'w-24', type: 'number', min: 60, max: 600, value: draft.poll_seconds, 'aria-label': 'Poll interval in seconds',
           onChange: e => { const v = parseInt(e.target.value, 10); set(d => { d.poll_seconds = Number.isFinite(v) ? v : 120 }) } })
       }),
       jsxs('div', {
@@ -603,12 +760,16 @@ function SettingsPage() {
 }
 
 // Pure helpers, for the offline tests (tests/js/warnings.test.mjs).
-export const _test = { warnMark, alreadyWarned, fallbackWarnings, joinUsage, currentProfile, scoped, openSettings }
+export const _test = {
+  warnMark, alreadyWarned, fallbackWarnings, joinUsage, currentProfile, scoped, openSettings, shortLabel, nousWindows,
+  nousChipModel, fixWindow, poolOrder, sectionView, windowScope, isLimited, fmtPct, fmtWhen, msToIso, anyLoading, pollMs,
+  rowsWaiting
+}
 
 export default {
   id: ID,
   name: 'Plan Usage',
-  description: 'Claude / ChatGPT / Claude Code plan windows per account, Nous credits and Admin-key API spend in the status bar.',
+  description: 'Claude / ChatGPT / Claude Code plan windows per account, Nous plan limits or credits and Admin-key API spend in the status bar.',
   register(ctx) {
     _rest = ctx.rest
     _storage = ctx.storage

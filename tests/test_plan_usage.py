@@ -49,7 +49,7 @@ def test_normalize_config_validation(api):
     assert cfg["disabled"] == ["anthropic:abc", "OPENAI_ADMIN_KEY"]
     assert cfg["poll_seconds"] == 60
     assert "admin_keys" not in cfg and "unknown" not in cfg
-    assert api.normalize_config({"poll_seconds": 99999})["poll_seconds"] == 1800
+    assert api.normalize_config({"poll_seconds": 99999})["poll_seconds"] == api.POLL_MAX_S == 600
     assert api.normalize_config({"poll_seconds": "x"})["poll_seconds"] == 120
     assert api.normalize_config({"warn_near_limit": True})["warn_near_limit"] is True
     assert api.normalize_config({"warn_near_limit": "yes"})["warn_near_limit"] is False  # only a real true opts in
@@ -530,6 +530,118 @@ def test_nous_not_signed_in_and_failure(api, fake_module):
     api._nous_state(force=True)
     out = api._nous_state(force=False)
     assert out["ok"] is False and "TimeoutError" in out["error"] and "fetched_at" in out
+
+
+def test_nous_failure_kinds(api, fake_module):
+    # BillingLookupFailure is a str Enum: compare by value, with or without the enum wrapper.
+    for failure, word in ((SimpleNamespace(value="auth_rejected"), "refused"), ("retryable", "unreachable")):
+        fake_module("agent.account_usage",
+                    build_credits_view=lambda f=failure, **k: SimpleNamespace(logged_in=False, failure=f))
+        out = api._fetch_nous()
+        assert out["ok"] is False and word in out["error"]
+
+
+# Hermes v1.0.0's real /billing view for a usage-window Plus account (rendered from core, top-up $0).
+WINDOW_LINES = (
+    "Plus",
+    "Today                   [||||      ]  40% used  ·  resets in 4h",
+    "This week               [|         ]  <1% used  ·  resets in 2d 23h",
+    "This month              [||||||||||]  100% used  ·  resets in 19d 23h",
+    "Large models (monthly)  [||||||||||]  100% used  ·  resets in 19d 23h",
+    "Monthly large-model usage is used up. Resets Jan 2. Past this, large models use your credits.",
+    "Keep going on credits: on. Uses your credits when included usage runs out.",
+    "Top-up credits: $0.00",
+    "Renews: Jan 3, 2027",
+)
+
+
+def test_split_nous_lines_usage_window(api):
+    lines, window = api.split_nous_lines(list(WINDOW_LINES))
+    assert window is True
+    assert lines == list(WINDOW_LINES[5:])  # plan header and gauge rows dropped: the chip draws them
+    # Credit-grant plans: "Subscription: 43% remaining (57% used)" has a colon, so nothing is dropped.
+    legacy = ["Subscription: 43% remaining (57% used) • resets in 3d", "Subscription credits: $12.50",
+              "Top-up credits: $3.00", "Total usable: $15.50"]
+    assert api.split_nous_lines(legacy) == (legacy, False)
+
+
+def test_fetch_nous_usage_window_account(api, fake_module):
+    fake_module("agent.account_usage", build_credits_view=lambda **k: SimpleNamespace(
+        logged_in=True, depleted=False, balance_lines=WINDOW_LINES))
+    out = api._fetch_nous()
+    assert out["ok"] and out["usage_window"] is True
+    assert out["subscription_usd"] is None and out["topup_usd"] == 0.0 and out["total_usd"] == 0.0
+    assert out["lines"][-2:] == ["Top-up credits: $0.00", "Renews: Jan 3, 2027"]
+    assert not any("% used" in ln for ln in out["lines"])
+    # Fallback gauges for the desktop when model.options has no plan_usage yet.
+    assert out["windows"] == [
+        {"label": "Today", "used_percent": 40.0, "reset_text": "resets in 4h", "scope": "all"},
+        {"label": "This week", "used_percent": 0.5, "reset_text": "resets in 2d 23h", "scope": "all"},
+        {"label": "This month", "used_percent": 100.0, "reset_text": "resets in 19d 23h", "scope": "all"},
+        {"label": "Large models (monthly)", "used_percent": 100.0, "reset_text": "resets in 19d 23h", "scope": "top_tier"},
+    ]
+
+
+def test_nous_gauge_rows_without_bar_or_reset_and_with_colon(api):
+    rows = ["Today  40% used", "Server: odd label  [||  ]  12% used  ·  resets soon"]
+    assert [w["used_percent"] for w in api.parse_nous_windows(rows)] == [40.0, 12.0]
+    assert api.split_nous_lines(rows) == ([], True)  # a colon in a server label no longer leaks the row
+
+
+def test_nous_never_signed_in_is_not_an_error(api, fake_module):
+    fake_module("agent.account_usage", build_credits_view=lambda **k: SimpleNamespace(logged_in=False, failure=None))
+    out = api._fetch_nous()
+    assert out["ok"] is False and out["signed_out"] is True
+
+
+def test_failed_fetches_retry_sooner(api, fake_module, monkeypatch):
+    spawned = []
+    monkeypatch.setattr(api, "_spawn", lambda tag, fn: spawned.append(tag))
+    now = api.time.time()
+    api._nous_cache.clear()
+    api._nous_cache.update({"ok": False, "error": "x", "_at": now - api.FAIL_TTL_S - 1})
+    api._nous_state(force=False)
+    assert spawned == ["nous"]  # an error older than FAIL_TTL_S is retried
+    spawned.clear()
+    api._nous_cache.update({"ok": True, "_at": now - api.FAIL_TTL_S - 1})
+    api._nous_state(force=False)
+    assert spawned == []  # a good value keeps the normal 5-minute TTL
+    api._nous_cache.update({"ok": False, "signed_out": True, "_at": now - api.FAIL_TTL_S - 1})
+    api._nous_state(force=False)
+    assert spawned == []  # not signed in is a steady state, not a failure
+
+
+def test_spawn_start_failure_does_not_wedge_the_tag(api, monkeypatch):
+    class Boom:
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(api.threading, "Thread", Boom)
+    api._spawn("t1", lambda: None)
+    assert "t1" not in api._inflight
+
+
+def test_save_config_uses_unique_temp_files(api, monkeypatch):
+    names = []
+    real = api.tempfile.mkstemp
+
+    def spy(*a, **k):
+        fd, name = real(*a, **k)
+        names.append(name)
+        return fd, name
+
+    monkeypatch.setattr(api.tempfile, "mkstemp", spy)
+    api.save_config({"poll_seconds": 90})
+    api.save_config({"poll_seconds": 100})
+    assert len(set(names)) == 2 and not any(api.Path(n).exists() for n in names)
+    assert api.load_config()["poll_seconds"] == 100
+
+
+def test_directsdk_default_label_is_auto(api):
+    assert api.default_account_name("claude-subscription-directsdk-experimental", "setup-token-2", 2).endswith(" 2")
 
 
 # ── API spend ────────────────────────────────────────────────────────────────

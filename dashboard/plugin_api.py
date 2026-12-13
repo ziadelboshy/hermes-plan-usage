@@ -34,6 +34,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -84,8 +85,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "warn_near_limit": False,  # pop up a warning when the default account passes 90% (off: chips show it)
 }
 
+PLUGIN_VERSION = "0.4.0"
 NOUS_TTL_S = 300
 API_TTL_S = 1800
+FAIL_TTL_S = 120  # a failed fetch retries soon instead of pinning the error for a full TTL
+# Hermes core drops a usage snapshot older than 15 min from model.options (SNAPSHOT_STALE_AFTER_S) and
+# refreshes it only after answering, so polling slower than that would leave every plan chip empty.
+POLL_MAX_S = 600
 HTTP_TIMEOUT_S = 15
 FORCE_FLOOR_S = 30  # a forced refresh (click / palette) bypasses the caches at most this often
 
@@ -152,7 +158,7 @@ def normalize_config(raw: Any) -> dict:
             disabled.append(text)
     cfg["disabled"] = disabled
     try:
-        cfg["poll_seconds"] = max(60, min(1800, int(raw.get("poll_seconds", 120))))
+        cfg["poll_seconds"] = max(60, min(POLL_MAX_S, int(raw.get("poll_seconds", 120))))
     except (TypeError, ValueError):
         cfg["poll_seconds"] = 120
     cfg["warn_near_limit"] = raw.get("warn_near_limit") is True
@@ -180,16 +186,28 @@ def save_config(cfg: dict) -> dict:
     with _config_lock:
         path = _config_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(cfg, indent=2), "utf-8")
-        os.replace(tmp, path)
+        # One settings file serves every profile's process: a unique temp name per write, and one retry
+        # because Windows refuses os.replace while another process briefly holds the target open.
+        fd, tmp_name = tempfile.mkstemp(prefix="settings.", suffix=".json.tmp", dir=str(path.parent))
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(cfg, indent=2))
+            try:
+                os.replace(tmp, path)
+            except PermissionError:
+                time.sleep(0.2)
+                os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     return cfg
 
 
 # ── Claude / Codex accounts: metadata from Hermes's credential pool ─────────
 
 _AUTO_LABEL_RE = re.compile(
-    r"^(device_code|hermes_pkce|claude_code|codex_cli|gh_cli|manual(:.*)?|env:.*|[a-z0-9-]+-(oauth|api-key|key)-\d+)$",
+    r"^(device_code|hermes_pkce|claude_code|codex_cli|gh_cli|manual(:.*)?|env:.*|[a-z0-9-]+-(oauth|api-key|key|token)-\d+)$",
     re.I)
 
 
@@ -323,8 +341,8 @@ def set_default_account(key: str) -> dict:
         raise ValueError("Hermes could not reorder that account")
     priority = getattr(moved, "priority", 0)
     if priority != 0:
-        why = ("Hermes keeps manually added Anthropic accounts (hermes auth add) ahead of ones it "
-               "detects itself" if provider == "anthropic" else "Hermes re-sorted the pool")
+        why = ("Hermes applies its own ordering to Anthropic accounts (it ranks manually added accounts "
+               "and its own logins)" if provider == "anthropic" else "Hermes re-sorted the pool")
         return {"ok": False, "note": f"Not made the default: {why}, so this account stays at #{priority + 1}."}
     out: dict[str, Any] = {"ok": True}
     strategy = get_pool_strategy(provider)
@@ -341,6 +359,13 @@ _MONEY_RE = re.compile(
     r"^\s*(Subscription credits|Top-up credits|Total usable|Balance|Credits)\s*:\s*\$?\s*(-?[0-9][0-9,]*\.?[0-9]*)",
     re.I)
 _NOUS_SKIP = ("Top up", "(or run", "Provider:", "\U0001f4c8")
+# A usage-window plan (Plus/Super/Ultra since Nov 2026: included usage with daily/weekly/monthly limits, no
+# monthly credits) renders each allowance as "<title>  [bar]  <N>% used  ·  resets in 4h" (core
+# _render_usage_window_lines; the bar is optional). Credit-grant plans render "Subscription: 60% remaining
+# (40% used)" with single spaces, which never matches. The desktop draws the gauges from model.options'
+# plan_usage when it has them, else from the ``windows`` parsed here; the rows leave the tooltip lines.
+_NOUS_GAUGE_RE = re.compile(
+    r"^\s*(?P<title>\S.*?)\s{2,}(?:\[[^\]]*\]\s{2,})?(?P<lt><)?(?P<pct>\d{1,3})%\s+used\b(?:\s+·\s+(?P<reset>.+?))?\s*$")
 
 
 def parse_nous_lines(lines: list[str]) -> dict:
@@ -361,17 +386,52 @@ def parse_nous_lines(lines: list[str]) -> dict:
     }
 
 
+def parse_nous_windows(lines: list[str]) -> list[dict]:
+    """Gauge rows -> [{label, used_percent, reset_text, scope}] (fallback for when model.options has no
+    plan_usage yet). "<1%" becomes 0.5 so it never reads as untouched."""
+    out = []
+    for line in lines:
+        m = _NOUS_GAUGE_RE.match(line)
+        if not m:
+            continue
+        pct = min(100.0, float(m.group("pct")))
+        title = m.group("title").strip()
+        out.append({"label": title, "used_percent": 0.5 if m.group("lt") and pct <= 1 else pct,
+                    "reset_text": (m.group("reset") or "").strip() or None,
+                    "scope": "top_tier" if "large" in title.lower() else "all"})
+    return out
+
+
+def split_nous_lines(lines: list[str]) -> tuple[list[str], bool]:
+    """(tooltip lines, usage_window). A usage-window layout starts with the plan name (or the title) and
+    lists gauge rows; both are dropped because the chip shows the plan and draws the gauges itself."""
+    gauges = [ln for ln in lines if _NOUS_GAUGE_RE.match(ln)]
+    if not gauges:
+        return lines, False
+    first = lines.index(gauges[0])
+    head = lines[:first]
+    # Everything before the first gauge is the plan/title header ("Plus", or "Nous credits").
+    rest = [ln for ln in lines[first:] if ln not in gauges]
+    return [ln for ln in head if ":" in ln] + rest, True
+
+
 def _fetch_nous() -> dict:
     from agent.account_usage import build_credits_view
 
     view = build_credits_view(markdown=False, timeout=HTTP_TIMEOUT_S)
     if not getattr(view, "logged_in", False):
-        return {"ok": False,
-                "error": "not signed in to Nous Portal (hermes auth add nous), or the Portal is unreachable"}
-    lines = [str(ln) for ln in (getattr(view, "balance_lines", ()) or ())
-             if str(ln).strip() and not str(ln).lstrip().startswith(_NOUS_SKIP)]
-    return {"ok": True, "lines": lines[:8], **parse_nous_lines(lines),
-            "depleted": bool(getattr(view, "depleted", False))}
+        failure = str(getattr(getattr(view, "failure", None), "value", getattr(view, "failure", None)) or "")
+        if failure == "auth_rejected":  # a token is held but the Portal refused it
+            return {"ok": False, "error": "Nous Portal refused the sign-in: run hermes auth add nous again"}
+        if failure:  # outage, timeout or transport error: try again later
+            return {"ok": False, "error": "Nous Portal is unreachable right now; retrying in 2 minutes"}
+        # Never signed in (API-key or non-Nous user): not an error, the desktop shows no chip.
+        return {"ok": False, "signed_out": True, "error": "not signed in to Nous Portal (hermes auth add nous)"}
+    raw = [str(ln) for ln in (getattr(view, "balance_lines", ()) or ())
+           if str(ln).strip() and not str(ln).lstrip().startswith(_NOUS_SKIP)]
+    lines, usage_window = split_nous_lines(raw)
+    return {"ok": True, "lines": lines[:8], **parse_nous_lines(raw), "usage_window": usage_window,
+            "windows": parse_nous_windows(raw), "depleted": bool(getattr(view, "depleted", False))}
 
 
 # ── API spend (Admin keys, declared config_schema secrets) ──────────────────
@@ -423,7 +483,7 @@ _OPENER = build_opener(_NoRedirect)
 
 
 def _http_json(url: str, headers: dict) -> dict:
-    req = Request(url, headers={**headers, "Accept": "application/json", "User-Agent": "hermes-plan-usage/0.2"})
+    req = Request(url, headers={**headers, "Accept": "application/json", "User-Agent": f"hermes-plan-usage/{PLUGIN_VERSION}"})
     with _OPENER.open(req, timeout=HTTP_TIMEOUT_S) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
@@ -518,14 +578,20 @@ def _spawn(tag: str, fn: Callable[[], None]) -> None:
     # Carry the caller's contextvars (Hermes's secret scope / profile home) into the worker, so
     # get_secret and plugin storage resolve for the same profile under multi-profile hosting.
     ctx = contextvars.copy_context()
-    threading.Thread(target=ctx.run, args=(run,), name=f"plan-usage-{tag}", daemon=True).start()
+    try:
+        threading.Thread(target=ctx.run, args=(run,), name=f"plan-usage-{tag}", daemon=True).start()
+    except Exception:  # e.g. RuntimeError: can't start new thread; let the next poll try again
+        with _lock:
+            _inflight.discard(tag)
+        logger.debug("plan-usage: could not start the %s refresh", tag, exc_info=True)
 
 
 def _nous_state(force: bool) -> dict:
     now = time.time()
     with _lock:
         cached = dict(_nous_cache)
-    if force or not cached or now - cached.get("_at", 0) > NOUS_TTL_S:
+    if force or not cached or now - cached.get("_at", 0) > (
+            NOUS_TTL_S if cached.get("ok") or cached.get("signed_out") else FAIL_TTL_S):
         def job():
             try:
                 result = _fetch_nous()
@@ -551,7 +617,7 @@ def _api_state(cfg: dict, force: bool) -> dict:
         row = {k: slot[k] for k in ("env", "provider", "name", "present")}
         with _lock:
             cached = dict(_api_cache.get(env, {}))
-        if force or not cached or now - cached.get("_at", 0) > API_TTL_S:
+        if force or not cached or now - cached.get("_at", 0) > (API_TTL_S if cached.get("ok") else FAIL_TTL_S):
             def job(env=env, provider=provider):
                 result = _fetch_api_spend(provider, _secret(env))
                 with _lock:
