@@ -120,3 +120,95 @@ def entry(eid, label, status=None, token="tok-SECRET-VALUE", source="manual", au
 
 def fresh_id() -> str:
     return uuid.uuid4().hex[:6]
+
+
+# ── fake Hermes store reader for the usage route (tests/test_usage.py) ───────
+
+class FakeStoreContention(Exception):
+    """Stand-in for persistence.StoreContention (another connection holds the store)."""
+
+
+class _FakeAnalytics:
+    def __init__(self, spec, calls):
+        self.spec, self.calls = spec, calls
+
+    def _filter(self, rows, started_since, by_session):
+        if self.spec.get("ignore_cutoff"):
+            return list(rows)
+        if by_session:
+            keep = {s["id"] for s in self.spec["sessions"] if (s.get("started_at") or 0) >= started_since}
+            return [r for r in rows if r.get("session_id") in keep]
+        return [s for s in rows if (s.get("started_at") or 0) >= started_since]
+
+    def insight_model_usage(self, *, started_since, source=None):
+        self.calls.append(("model_usage", started_since))
+        return self._filter(self.spec["model_rows"], started_since, True)
+
+    def insight_sessions(self, *, started_since, source=None):
+        self.calls.append(("sessions", started_since))
+        if self.spec.get("raise_in_read") is not None:
+            raise self.spec["raise_in_read"]
+        return self._filter(self.spec["sessions"], started_since, False)
+
+
+@pytest.fixture
+def usage_core(fake_module, tmp_path):
+    """Fake ``persistence_assembly`` + ``persistence`` + ``hermes_constants`` over a temp Hermes root.
+
+    ``state["stores"][<home path str>]`` = {"model_rows": [...], "sessions": [...], "raise": exc|None,
+    "delay": seconds, "ignore_cutoff": bool}. ``state["add_profile"](name)`` makes a live named profile;
+    ``state["store"](home, ...)`` registers its store. ``state["home"]`` is the current (active) home."""
+    import contextlib
+    import re
+    import time as _time
+
+    root = tmp_path / "hroot"
+    root.mkdir()
+    (root / "config.yaml").write_text("{}\n", encoding="utf-8")
+    state = {"root": root, "home": root, "stores": {}, "calls": [], "opened": [], "closed": 0}
+
+    def add_profile(name, live=True):
+        home = root / "profiles" / name
+        home.mkdir(parents=True)
+        if live:
+            (home / "config.yaml").write_text("{}\n", encoding="utf-8")
+        return home
+
+    def store(home, model_rows=(), sessions=(), **extra):
+        state["stores"][str(Path(home))] = {"model_rows": list(model_rows), "sessions": list(sessions), **extra}
+
+    state["add_profile"], state["store"] = add_profile, store
+
+    def profile_scope(profile=None, *, home=None):
+        return types.SimpleNamespace(profile_dir=Path(home))
+
+    def store_exists(scope):
+        return str(scope.profile_dir) in state["stores"]
+
+    @contextlib.contextmanager
+    def open_persistence_reader(target, *, patience_s=None, check_drift=False):
+        spec = state["stores"][str(Path(target))]
+        state["opened"].append((Path(target).name, patience_s))
+        try:
+            if spec.get("delay"):
+                _time.sleep(spec["delay"])
+            if spec.get("raise") is not None:
+                raise spec["raise"]
+            yield types.SimpleNamespace(usage_analytics=_FakeAnalytics(spec, state["calls"]))
+        finally:
+            state["closed"] += 1
+
+    def profile_name_for_home(path):
+        p = Path(path)
+        if p == root:
+            return "default"
+        return p.name if p.parent.name == "profiles" else None
+
+    fake_module("persistence_assembly", open_persistence_reader=open_persistence_reader,
+                store_exists=store_exists, profile_scope=profile_scope)
+    fake_module("persistence", StoreContention=FakeStoreContention)
+    fake_module("hermes_constants", get_default_hermes_root=lambda: state["root"],
+                get_hermes_home=lambda: state["home"], PROFILE_ID_RE=re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$"),
+                named_profile_is_live=lambda p: Path(p).is_dir() and (Path(p) / "config.yaml").is_file(),
+                profile_name_for_home=profile_name_for_home)
+    return state

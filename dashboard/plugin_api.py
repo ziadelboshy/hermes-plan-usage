@@ -32,6 +32,7 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -85,7 +86,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "warn_near_limit": False,  # pop up a warning when the default account passes 90% (off: chips show it)
 }
 
-PLUGIN_VERSION = "0.4.0"
+PLUGIN_VERSION = "0.5.0"
 NOUS_TTL_S = 300
 API_TTL_S = 1800
 FAIL_TTL_S = 120  # a failed fetch retries soon instead of pinning the error for a full TTL
@@ -662,6 +663,373 @@ def build_status(force: bool = False) -> dict:
     return out
 
 
+# ── usage trends (Settings page): 30 days per profile, read-only ─────────────
+#
+# Read through Hermes's public read-only store reader (``persistence_assembly``, core >= 0.23.3), imported
+# inside the usage function so an older core still loads the rest of the backend. Only the per-model usage
+# rows and the sessions' start time + counters of the window are read; no message content or titles. A
+# session's usage counts on the local calendar day it STARTED (Hermes's own Usage page rule). Nothing runs
+# unless the Settings page asks; the work happens in the request's worker thread (no new thread).
+
+USAGE_DAYS = 30
+USAGE_TTL_S = 300          # a complete result; a partial or failed one keeps FAIL_TTL_S
+USAGE_BUDGET_S = 4.0       # overall read budget, checked between profiles
+USAGE_PATIENCE_S = 1.0     # how long one profile's reader waits on a store another connection holds
+USAGE_MAX_PROFILES = 12
+USAGE_MAX_ROWS = 2000
+USAGE_NAME_MAX = 80        # model / provider names are cut to this length
+USAGE_LOCK_WAIT_S = 15     # a request waiting on another request's read gives up after this
+USAGE_UNSUPPORTED = {"supported": False, "reason": "needs Hermes 0.23.3 or newer"}
+COST_STATUSES = ("actual", "estimated", "included", "unknown")
+# response field -> per-model usage row column (insight_model_usage)
+_USAGE_COUNTERS = (("calls", "api_call_count"), ("input", "input_tokens"), ("output", "output_tokens"),
+                   ("cache_read", "cache_read_tokens"), ("cache_write", "cache_write_tokens"),
+                   ("reasoning", "reasoning_tokens"))
+# counters the sessions row carries (insight_sessions has no reasoning column; core's residual sets it to 0)
+_RESIDUAL_COUNTERS = ("calls", "input", "output", "cache_read", "cache_write")
+_TOKEN_FIELDS = ("input", "output", "cache_read", "cache_write")  # core's total_tokens convention
+
+_usage_lock = threading.Lock()
+_usage_cache: dict[str, Any] = {}
+_usage_last_forced = 0.0
+
+
+def _num(value: Any) -> float:
+    """A stored number as a finite float >= 0; None, NaN, text and negatives become 0."""
+    try:
+        f = float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return f if math.isfinite(f) and f > 0 else 0.0
+
+
+_PATHLIKE_RE = re.compile(r"^([A-Za-z]:[\\/]|[\\/~])")
+
+
+def _usage_name(value: Any) -> str:
+    """A display name: control characters stripped, cut to USAGE_NAME_MAX. A local file path (a custom or
+    local provider can name a model by its file) keeps only the file name, so no user folder reaches the JSON."""
+    text = re.sub(r"[\x00-\x1f\x7f]", "", str(value or "")).strip()
+    if _PATHLIKE_RE.match(text):
+        text = re.split(r"[\\/]", text)[-1].strip()
+    return text[:USAGE_NAME_MAX] or "unknown"
+
+
+def _usage_provider(value: Any) -> str:
+    """Billing provider slug; '' and 'unknown' are one group."""
+    text = _usage_name(value)
+    return "unknown" if text.lower() == "unknown" else text
+
+
+def usage_window(now: Optional[datetime] = None) -> dict:
+    """The 30 local calendar days ending today: day strings oldest first, the start cutoff (local midnight
+    29 days ago, as a timestamp) and a tz label like ``UTC+02:00``."""
+    now = now or datetime.now()
+    first = now.date() - timedelta(days=USAGE_DAYS - 1)
+    offset = datetime.now().astimezone().utcoffset() or timedelta(0)
+    mins = int(offset.total_seconds() // 60)
+    tz = f"UTC{'+' if mins >= 0 else '-'}{abs(mins) // 60:02d}:{abs(mins) % 60:02d}"
+    return {"first": first, "days": [(first + timedelta(days=i)).isoformat() for i in range(USAGE_DAYS)],
+            "cutoff": datetime.combine(first, datetime.min.time()).timestamp(), "tz": tz}
+
+
+def _usage_profiles(get_default_hermes_root, get_hermes_home, profile_id_re, named_profile_is_live,
+                    profile_name_for_home) -> tuple[list[tuple[str, Path]], Optional[str], str]:
+    """(profile name, home) pairs: ``default`` = the root, then live named profiles; the note; the active name.
+
+    Mirrors core's own named-profile scan with public names only. A profiles folder that cannot be listed
+    (denied) falls back to the current profile with note ``profiles_unreadable``."""
+    home = Path(get_hermes_home())
+    active = profile_name_for_home(home) or "default"
+    root = Path(get_default_hermes_root())
+    note = None
+    homes: list[tuple[str, Path]] = [("default", root)] if root.is_dir() else []
+    try:
+        entries = sorted((root / "profiles").iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        entries = []  # a single-profile install: the root only
+    except OSError:
+        entries, homes, note = [], [(active, home)], "profiles_unreadable"
+    for entry in entries:
+        if entry.name == "default" or not profile_id_re.fullmatch(entry.name):
+            continue
+        try:
+            live = named_profile_is_live(entry)
+        except OSError:
+            continue  # one unreadable entry hides only itself
+        if live:
+            homes.append((entry.name, entry))
+    if len(homes) > USAGE_MAX_PROFILES:
+        keep = homes[:USAGE_MAX_PROFILES]
+        act = next((h for h in homes if h[0] == active), None)
+        if act is not None and act not in keep:
+            keep[-1] = act
+        homes, note = keep, note or "profiles_capped"
+    return homes, note, active
+
+
+def _empty_usage_group() -> dict:
+    return {**{k: 0 for k, _ in _USAGE_COUNTERS}, "est_cost": 0.0, "actual_cost": 0.0,
+            "tok_by_status": dict.fromkeys(COST_STATUSES, 0)}
+
+
+def aggregate_profile_usage(model_rows: list, sessions: list, first_day) -> dict[tuple, dict]:
+    """Group one profile's window into {(day index, provider, model): totals}.
+
+    Each usage row counts on the local start day of its session. Then, like core ``agent/insights.py``, each
+    session adds ``max(0, session counter - sum of its usage rows)`` per counter under its own model/provider
+    (covers legacy sessions and absolute updates; background tasks live only in the usage rows). ``actual_cost``
+    sums ``actual_cost_usd`` only where it is > 0; ``tok_by_status`` splits input+output+cache tokens by the
+    row's cost status."""
+    def day_index(ts: Any) -> Optional[int]:
+        try:
+            idx = (datetime.fromtimestamp(float(ts)).date() - first_day).days
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+        return idx if 0 <= idx < USAGE_DAYS else None
+
+    session_day: dict[Any, Optional[int]] = {}
+    for s in sessions:
+        if isinstance(s, dict) and s.get("id") is not None:
+            session_day[s["id"]] = day_index(s.get("started_at"))
+    groups: dict[tuple, dict] = {}
+
+    def add(day: int, provider: Any, model: Any, counts: dict, est: float, actual: float, status: Any) -> None:
+        g = groups.setdefault((day, _usage_provider(provider), _usage_name(model)), _empty_usage_group())
+        for k, _ in _USAGE_COUNTERS:
+            g[k] += counts.get(k, 0)
+        g["est_cost"] += est
+        if actual > 0:
+            g["actual_cost"] += actual
+        g["tok_by_status"][status if status in COST_STATUSES else "unknown"] += sum(counts.get(k, 0) for k in _TOKEN_FIELDS)
+
+    totals: dict[Any, dict] = {}
+    for r in model_rows:
+        if not isinstance(r, dict) or r.get("session_id") not in session_day:
+            continue  # a row of a session outside the window
+        counts = {k: int(_num(r.get(col))) for k, col in _USAGE_COUNTERS}
+        # Stored estimate only. Core Insights re-prices rows with no cost_status AND no cost_source from its
+        # private pricing table; here they stay $0 / "unknown" (the UI says "not priced").
+        est, actual = _num(r.get("estimated_cost_usd")), _num(r.get("actual_cost_usd"))
+        t = totals.setdefault(r["session_id"], {**dict.fromkeys(_RESIDUAL_COUNTERS, 0), "est": 0.0, "actual": 0.0})
+        for k in _RESIDUAL_COUNTERS:
+            t[k] += counts[k]
+        t["est"] += est
+        t["actual"] += actual
+        day = session_day[r["session_id"]]
+        if day is not None:
+            add(day, r.get("billing_provider"), r.get("model"), counts, est, actual, r.get("cost_status"))
+    columns = dict(_USAGE_COUNTERS)
+    for s in sessions:
+        day = session_day.get(s.get("id")) if isinstance(s, dict) else None
+        if day is None:
+            continue
+        t = totals.get(s["id"]) or {**dict.fromkeys(_RESIDUAL_COUNTERS, 0), "est": 0.0, "actual": 0.0}
+        residual = {k: max(0, int(_num(s.get(columns[k]))) - t[k]) for k in _RESIDUAL_COUNTERS}
+        res_est = max(0.0, _num(s.get("estimated_cost_usd")) - t["est"])
+        res_actual = max(0.0, _num(s.get("actual_cost_usd")) - t["actual"])
+        if any(residual.values()) or res_est or res_actual:
+            add(day, s.get("billing_provider"), s.get("model"), residual, res_est, res_actual,
+                s.get("cost_status"))
+    return {k: g for k, g in groups.items()
+            if any(g[c] for c, _ in _USAGE_COUNTERS) or g["est_cost"] or g["actual_cost"]}
+
+
+def _usage_tokens(row: dict) -> int:
+    return sum(row[k] for k in _TOKEN_FIELDS)
+
+
+def _merge_usage_row(into: dict, row: dict) -> None:
+    for k, _ in _USAGE_COUNTERS:
+        into[k] += row[k]
+    into["est_cost"] += row["est_cost"]
+    into["actual_cost"] += row["actual_cost"]
+    for s in COST_STATUSES:
+        into["tok_by_status"][s] += row["tok_by_status"][s]
+
+
+def cap_usage_rows(rows: list[dict], cap: int = USAGE_MAX_ROWS) -> tuple[list[dict], bool]:
+    """At most ``cap`` rows: the smallest models (30-day tokens, then cost) fold into model ``other`` of their
+    (profile, provider) until the rows fit. Returns (rows, truncated)."""
+    if len(rows) <= cap:
+        return rows, False
+    size: dict[tuple, list] = {}
+    days_of: dict[tuple, set] = {}
+    other_days: dict[tuple, set] = {}
+    for r in rows:
+        key = (r["profile"], r["provider"], r["model"])
+        s = size.setdefault(key, [0, 0.0])
+        s[0] += _usage_tokens(r)
+        s[1] += r["est_cost"]
+        days_of.setdefault(key, set()).add(r["d"])
+        if r["model"] == "other":
+            other_days.setdefault(key[:2], set()).add(r["d"])
+    count, folded = len(rows), set()
+    for key in sorted((k for k in size if k[2] != "other"), key=lambda k: (size[k][0], size[k][1], k)):
+        if count <= cap:
+            break
+        merged = other_days.setdefault(key[:2], set())
+        count += len(days_of[key] - merged) - len(days_of[key])
+        merged |= days_of[key]
+        folded.add(key)
+    out: dict[tuple, dict] = {}
+    for r in rows:
+        model = "other" if (r["profile"], r["provider"], r["model"]) in folded else r["model"]
+        key = (r["d"], r["profile"], r["provider"], model)
+        if key in out:
+            _merge_usage_row(out[key], r)
+        else:
+            out[key] = {**r, "model": model, "tok_by_status": dict(r["tok_by_status"])}
+    merged_rows = list(out.values())
+    if len(merged_rows) > cap:  # still more (profile, provider, day) cells than the cap: fold whole pairs
+        merged_rows = _fold_pairs(merged_rows, cap)
+    merged_rows.sort(key=lambda r: (r["d"], r["profile"], r["provider"], r["model"]))
+    return merged_rows, True
+
+
+def _fold_pairs(rows: list[dict], cap: int) -> list[dict]:
+    """Second fold stage: the smallest (profile, provider) pairs merge into provider ``other`` / model ``other``
+    of their profile until the rows fit. Totals stay equal; nothing is dropped. With every pair folded at most
+    USAGE_MAX_PROFILES x USAGE_DAYS cells remain (360 < USAGE_MAX_ROWS)."""
+    size: dict[tuple, list] = {}
+    for r in rows:
+        s = size.setdefault((r["profile"], r["provider"]), [0, 0.0])
+        s[0] += _usage_tokens(r)
+        s[1] += r["est_cost"]
+    folded: set = set()
+    out: dict[tuple, dict] = {}
+    for pair in sorted(size, key=lambda k: (size[k][0], size[k][1], k)):
+        folded.add(pair)
+        out = {}
+        for r in rows:
+            gone = (r["profile"], r["provider"]) in folded
+            key = (r["d"], r["profile"], "other" if gone else r["provider"], "other" if gone else r["model"])
+            if key in out:
+                _merge_usage_row(out[key], r)
+            else:
+                out[key] = {**r, "provider": key[2], "model": key[3], "tok_by_status": dict(r["tok_by_status"])}
+        if len(out) <= cap:
+            break
+    return list(out.values()) if out else rows
+
+
+def _usage_error_status(exc: BaseException, contention: Any) -> str:
+    """``busy`` for a held/locked store, ``unreadable`` for anything else. Never the exception text."""
+    if contention is not None and isinstance(exc, contention):
+        return "busy"
+    if any(c.__name__ == "StoreContention" for c in type(exc).__mro__):
+        return "busy"
+    try:
+        from storage_errors import is_sqlite_lock_error
+
+        if is_sqlite_lock_error(exc):
+            return "busy"
+    except Exception:
+        pass
+    return "unreadable"
+
+
+def compute_usage() -> dict:
+    """One fresh 30-day read over every profile (no cache). See the section comment."""
+    try:
+        from hermes_constants import (PROFILE_ID_RE, get_default_hermes_root, get_hermes_home,
+                                      named_profile_is_live, profile_name_for_home)
+        from persistence_assembly import open_persistence_reader, profile_scope, store_exists
+    except Exception as exc:  # missing on old cores (ImportError); anything else must not 500 the route
+        if not isinstance(exc, (ImportError, AttributeError)):
+            logger.debug("plan-usage: core reader import failed (%s)", type(exc).__name__)
+        return dict(USAGE_UNSUPPORTED)
+    try:
+        from persistence import StoreContention
+    except (ImportError, AttributeError):
+        StoreContention = None  # noqa: N806 - classified by class name instead
+    window = usage_window()
+    try:
+        homes, note, active = _usage_profiles(get_default_hermes_root, get_hermes_home, PROFILE_ID_RE,
+                                              named_profile_is_live, profile_name_for_home)
+    except Exception as exc:
+        logger.debug("plan-usage: profile listing failed (%s)", type(exc).__name__)
+        homes, note, active = [], "profiles_unreadable", ""
+    started = time.monotonic()
+    profiles, rows, partial = [], [], False
+    for name, home in homes:
+        entry = {"name": name, "active": name == active, "status": "skipped"}
+        profiles.append(entry)
+        if time.monotonic() - started >= USAGE_BUDGET_S:
+            partial = True
+            continue
+        try:
+            home = Path(home)
+            if not store_exists(profile_scope(home=home)):
+                entry["status"] = "missing"
+                continue
+            with open_persistence_reader(home, patience_s=USAGE_PATIENCE_S) as store:
+                analytics = store.usage_analytics
+                model_rows = list(analytics.insight_model_usage(started_since=window["cutoff"]) or [])
+                sessions = list(analytics.insight_sessions(started_since=window["cutoff"]) or [])
+        except Exception as exc:
+            entry["status"] = _usage_error_status(exc, StoreContention)
+            logger.debug("plan-usage: usage read failed for one profile (%s)", type(exc).__name__)
+            continue
+        groups = aggregate_profile_usage(model_rows, sessions, window["first"])
+        entry["status"] = "ok" if groups else "no_data"
+        for (day, provider, model), g in groups.items():
+            rows.append({"d": day, "profile": name, "provider": provider, "model": model, **g})
+    for r in rows:
+        r["est_cost"], r["actual_cost"] = round(r["est_cost"], 6), round(r["actual_cost"], 6)
+    rows.sort(key=lambda r: (r["d"], r["profile"], r["provider"], r["model"]))
+    rows, truncated = cap_usage_rows(rows)
+    return {"supported": True, "generated_at": int(time.time()), "tz": window["tz"], "days": window["days"],
+            "partial": partial, "truncated": truncated, "note": note, "profiles": profiles, "rows": rows}
+
+
+def _allow_usage_force(force: bool) -> bool:
+    """Like _allow_force, with its own timestamp so a status-bar refresh does not eat the usage one."""
+    global _usage_last_forced
+    if not force:
+        return False
+    now = time.time()
+    with _lock:
+        if now - _usage_last_forced < FORCE_FLOOR_S:
+            return False
+        _usage_last_forced = now
+        return True
+
+
+def _usage_complete(data: dict) -> bool:
+    if data.get("supported") is False:
+        return True
+    return (not data.get("partial") and data.get("note") != "profiles_unreadable"
+            and all(p["status"] not in ("busy", "unreadable", "skipped") for p in data.get("profiles", [])))
+
+
+def build_usage(force: bool = False) -> dict:
+    """The cached 30-day usage payload. One module lock: a second request waits for the first read and then
+    answers from its cache. The cache key holds the local date, so the series moves on after midnight."""
+    force = _allow_usage_force(force)  # used up even when the lock wait times out; FORCE_FLOOR_S bounds that
+    key = datetime.now().date().isoformat()
+    if not _usage_lock.acquire(timeout=USAGE_LOCK_WAIT_S):
+        cached = _usage_cache.get("data")
+        if cached is not None and _usage_cache.get("key") == key:
+            return json.loads(json.dumps(cached))
+        window = usage_window()
+        return {"supported": True, "generated_at": int(time.time()), "tz": window["tz"], "days": window["days"],
+                "partial": True, "truncated": False, "note": "busy", "profiles": [], "rows": []}
+    try:
+        key = datetime.now().date().isoformat()  # again under the lock: the wait may have crossed midnight
+        cached = dict(_usage_cache)
+        if (not force and cached.get("key") == key
+                and time.time() - cached.get("at", 0) < cached.get("ttl", 0)):
+            return json.loads(json.dumps(cached["data"]))
+        data = compute_usage()
+        _usage_cache.clear()
+        _usage_cache.update(key=key, at=time.time(), data=data,
+                            ttl=USAGE_TTL_S if _usage_complete(data) else FAIL_TTL_S)
+        return json.loads(json.dumps(data))
+    finally:
+        _usage_lock.release()
+
+
 # ── routes ───────────────────────────────────────────────────────────────────
 
 @router.get("/status")
@@ -706,3 +1074,9 @@ def post_default(body: dict):
     except Exception as exc:
         logger.warning("plan-usage: set default failed (%s)", type(exc).__name__)
         return {"ok": False, "error": f"could not set default ({type(exc).__name__})"}
+
+
+@router.get("/usage")
+def get_usage(force: Optional[str] = None):
+    """30-day usage per profile for the Settings page. Read-only; no path, profile or days parameter."""
+    return build_usage(force=str(force or "").strip().lower() in ("1", "true", "yes"))

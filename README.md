@@ -17,6 +17,11 @@ the same floor). Pool entries that are plain API keys (for example `ANTHROPIC_AP
 from the environment) have no plan windows, so they get no chip, but they still count when Plan
 Usage works out the default and the fallback.
 
+The Settings page also shows **30-day usage trends** from Hermes's own usage records: tokens, API
+calls and the API-price estimate per day, by **Profile** (everything one profile used, on any
+provider) or by **Provider** (one provider across every profile, next to its live plan gauges and
+spend). See [Usage trends](#usage-trends).
+
 ## Install
 
 Once the plugin is listed in the Hermes plugin catalog:
@@ -60,7 +65,7 @@ profile, so the page is saved once for every Hermes profile (in the root Hermes 
   Hermes moves to the next account only when the first one runs out. Hermes has its own ordering
   rules (for `anthropic` it keeps accounts added with `hermes auth add` ahead of ones it found
   itself); when a rule puts the account back, the page says so instead of reporting success.
-- Poll interval: 60 to 1800 seconds (default 120).
+- Poll interval: 60 to 600 seconds (default 120).
 
 **Settings → Plugins → Plan Usage → Agent settings** (the form Hermes builds from `plugin.yaml`)
 holds the two optional secrets:
@@ -86,6 +91,26 @@ hermes auth add anthropic --label "Work"     # or openai-codex
 hermes auth list
 hermes auth remove anthropic "Work"          # index, entry id or exact label
 ```
+
+## Usage trends
+
+The top of the Settings page shows the last 30 days, one bar per local calendar day:
+
+- **Profile**: everything that profile used, on any provider, split by provider and model.
+- **Provider**: one provider summed over every profile, split by profile and model, next to that
+  provider's live data from the chips (plan windows of this profile's accounts, Nous limits or
+  credits, or organisation month-to-date spend from an Admin key). Plan percentages and token
+  counts are never mixed in one figure.
+
+The numbers come from each profile's session database, the same records `hermes insights` uses, read
+only while the Settings page asks for them (cached for 5 minutes; the refresh button skips the cache
+at most once every 30 seconds). They include background tasks (context compression, titles, vision).
+Usage counts on the local day each chat started: a chat that runs for several days shows all its usage
+on its first day, and chats started before the window are not included. The cost figure is Hermes's
+stored API-price estimate; usage covered by a subscription shows as "included in plan" and usage
+Hermes could not price shows as "not priced". Up to 12 profiles are read, within about 4 seconds;
+small models are grouped as "other" when there are very many. Needs Hermes 0.23.3 or newer for this
+section (the chips work from 0.23.0).
 
 ## Disclosure
 
@@ -124,6 +149,15 @@ hermes auth remove anthropic "Work"          # index, entry id or exact label
 - Its two declared secrets, through `agent.secret_scope.get_secret`. It never opens `.env`,
   `auth.json` or any other credential file, and never reads `os.environ` for secrets.
 - Its own settings file.
+- For the usage trends, only while the Settings page asks (`GET /usage`): every profile's session
+  database (`<profile>/state.db`), through Hermes's public read-only reader
+  (`persistence_assembly.open_persistence_reader`). This includes profiles that did not enable
+  Plan Usage. It lists `<root HERMES_HOME>/profiles/` (up to 12 live profiles) and reads each
+  profile's `config.yaml` for its storage setting. From the database it reads per-model usage rows
+  and session rows started in the last 30 days: start and end time, chat surface, model, provider
+  and its endpoint URL, token, call and message counts, and cost fields; plus a schema check (one
+  index and the sessions columns). The endpoint URL, chat surface and session ids are read but never
+  returned. It never reads message content, titles, prompts or tool payloads.
 
 **What it writes**
 
@@ -136,11 +170,17 @@ hermes auth remove anthropic "Work"          # index, entry id or exact label
   In a named profile that borrows the root profile's accounts (it has none of its own), the star
   reorders those shared accounts, so the new order also applies to the root profile and every
   other profile that borrows them.
+- Never to a session database. The reader opens it read-only (`mode=ro`); SQLite may create the
+  usual `state.db-wal` / `state.db-shm` files beside a database no Hermes process has open, but the
+  database file itself is never modified. Usage trends are kept in memory only, not stored.
 
 **What it does not do**: no telemetry or usage reporting, no subprocesses or shell commands, no
 tools, hooks or per-turn cost, no self-updating. Fetches run in short-lived background threads that
-start only when the status bar polls; nothing runs between polls. Key values and tokens are never
-sent to the desktop, logged or stored by the plugin.
+start only when the status bar polls; nothing runs between polls. Usage trends are read only while
+the Settings page is open, inside that request, with no timer or background thread. Key values and
+tokens are never sent to the desktop, logged or stored by the plugin. The usage route returns only
+profile names, status codes, days and per-model counts and costs: no paths, endpoint URLs, session
+ids, titles or error text.
 
 ## How it differs from other usage plugins in the catalog
 
@@ -189,21 +229,22 @@ sent to the desktop, logged or stored by the plugin.
 ```text
 plugin.yaml               manifest; config_schema declares the two optional secrets
 __init__.py               register(): a no-op, the plugin has no tools or hooks
-dashboard/plugin_api.py   backend routes under /api/plugins/plan-usage/*
+dashboard/plugin_api.py   backend routes under /api/plugins/plan-usage/* (status, config, default, usage)
 dashboard/manifest.json   backend manifest
-desktop/plugin.js         desktop half: status-bar chips, Settings → Plugins page, palette commands
-tests/                    offline pytest suite; tests/js/ has node:test tests for the warnings
+desktop/plugin.js         desktop half: status-bar chips, Settings → Plugins page with usage trends, palette commands
+tests/                    offline pytest suite; tests/js/ has node:test tests for the desktop half
 ```
 
 The tests are offline (no network, no real credentials, no real Hermes home; Hermes core modules
-are faked) and need only `pytest` (plus Node 20.6+ for the JS warning tests):
+are faked) and need only `pytest` (plus Node 20.6+ for the JS tests):
 
 ```bash
 python -m pytest -q
-node --import ./tests/js/register.mjs --test tests/js/warnings.test.mjs tests/js/profile.test.mjs tests/js/nous.test.mjs tests/js/chips.test.mjs   # Node 20.6+
+node --import ./tests/js/register.mjs --test tests/js/warnings.test.mjs tests/js/profile.test.mjs tests/js/nous.test.mjs tests/js/chips.test.mjs tests/js/usage.test.mjs tests/js/styles.test.mjs   # Node 20.6+
 ```
 
-They also pass with a Hermes checkout on `PYTHONPATH`. Validate the package the way the catalog
+They also pass with a Hermes checkout on `PYTHONPATH`; set `HERMES_CORE_PATH` to a Hermes checkout to
+also run the usage test against Hermes's real store code. Validate the package the way the catalog
 does:
 
 ```bash

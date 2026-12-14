@@ -584,6 +584,485 @@ function StatusGroup() {
   return jsx(Fragment, { children: chips })
 }
 
+// ── settings page styles (one scoped sheet, copied from reduce-token-usage with a pu- prefix) ──
+
+const STYLE_ID = 'pu-styles'
+const CSS = `
+.pu-root{container:pu/inline-size;color:var(--ui-text-primary);
+  --pu-warn:var(--ui-status-warning,var(--ui-yellow));
+  --pu-glow:0 0 0 1px color-mix(in srgb,var(--ui-accent) 25%,transparent),0 20px 60px -20px color-mix(in srgb,var(--ui-accent) 55%,transparent);
+  --pu-glow-sm:0 6px 20px color-mix(in srgb,var(--ui-accent) 40%,transparent);
+  --pu-tint-a:color-mix(in srgb,var(--ui-accent) 32%,transparent);
+  --pu-tint-b:color-mix(in srgb,var(--ui-blue) 16%,transparent);
+  --pu-blur:10px;--pu-blur-sm:5px}
+:root:not(.dark) .pu-root{
+  --pu-glow:0 0 0 1px color-mix(in srgb,var(--ui-accent) 18%,transparent),0 10px 28px -18px color-mix(in srgb,var(--ui-accent) 35%,transparent);
+  --pu-glow-sm:0 2px 8px color-mix(in srgb,var(--ui-accent) 22%,transparent);
+  --pu-tint-a:color-mix(in srgb,var(--ui-accent) 13%,transparent);
+  --pu-tint-b:color-mix(in srgb,var(--ui-blue) 7%,transparent);
+  --pu-blur:3px;--pu-blur-sm:2px}
+.pu-caption{font-size:12px;color:var(--ui-text-tertiary)}
+.pu-code{font-family:var(--font-mono,monospace);font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.pu-empty{font-size:12.5px;color:var(--ui-text-tertiary);padding:10px 0}
+
+.pu-head{display:grid;gap:10px;margin-bottom:20px}
+.pu-title{margin:0;font-size:34px;font-weight:700;line-height:1.05;letter-spacing:.02em;text-transform:uppercase;
+  background:linear-gradient(90deg,var(--ui-text-primary),color-mix(in srgb,var(--ui-accent) 75%,var(--ui-text-primary)) 60%,color-mix(in srgb,var(--ui-blue) 70%,var(--ui-text-primary)));
+  -webkit-background-clip:text;background-clip:text;color:transparent}
+.pu-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.pu-chips{display:inline-flex;gap:4px;padding:4px;border-radius:999px;background:color-mix(in srgb,var(--ui-base) 4%,transparent);border:1px solid var(--ui-stroke-tertiary)}
+.pu-chips-wrap{flex-wrap:wrap;max-width:100%;border-radius:16px;margin-top:14px}
+.pu-chip{border:0;background:none;padding:5px 14px;border-radius:999px;font:inherit;font-size:12.5px;font-weight:600;color:var(--ui-text-tertiary);cursor:pointer;transition:background .15s,color .15s,box-shadow .15s}
+.pu-chips-wrap .pu-chip{max-width:16rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pu-chip:hover{color:var(--ui-text-primary)}
+.pu-chip[aria-pressed=true]{background:color-mix(in srgb,var(--ui-accent) 24%,transparent);color:var(--ui-text-primary);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ui-accent) 55%,transparent),var(--pu-glow-sm)}
+.pu-chip:focus-visible{outline:2px solid var(--ui-accent);outline-offset:2px}
+
+.pu-hero{position:relative;overflow:hidden;border-radius:20px;padding:24px 26px 14px;box-shadow:var(--pu-glow);
+  border:1px solid color-mix(in srgb,var(--ui-accent) 22%,var(--ui-stroke-secondary));
+  background:radial-gradient(120% 140% at 0% 0%,var(--pu-tint-a),transparent 55%),radial-gradient(90% 120% at 100% 100%,var(--pu-tint-b),transparent 60%),var(--ui-bg-card)}
+.pu-hero::after{content:"";position:absolute;inset:0;pointer-events:none;
+  background-image:linear-gradient(color-mix(in srgb,var(--ui-base) 4%,transparent) 1px,transparent 1px),linear-gradient(90deg,color-mix(in srgb,var(--ui-base) 4%,transparent) 1px,transparent 1px);
+  background-size:28px 28px;-webkit-mask-image:linear-gradient(180deg,var(--ui-base),transparent 80%);mask-image:linear-gradient(180deg,var(--ui-base),transparent 80%)}
+.pu-hero>*{position:relative;z-index:1}
+.pu-hero-top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:20px}
+.pu-eyebrow{font-size:11px;letter-spacing:.14em;text-transform:uppercase;font-weight:700;color:color-mix(in srgb,var(--ui-accent) 70%,var(--ui-text-primary))}
+.pu-stat{font-size:12px;color:var(--ui-text-tertiary)}
+.pu-stat b{display:block;font-size:22px;font-weight:600;color:var(--ui-text-primary);font-variant-numeric:tabular-nums}
+.pu-stat small{font-size:11px}
+.pu-chart{margin-top:12px}
+.pu-legend{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:11.5px;color:var(--ui-text-tertiary);margin-bottom:4px}
+.pu-legend span::before{content:"";display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:6px;background:var(--pu-c)}
+.pu-legend-line{--pu-c:var(--ui-accent)}.pu-legend-bar{--pu-c:color-mix(in srgb,var(--ui-text-tertiary) 45%,transparent)}
+.pu-plot{position:relative}
+.pu-plot svg{display:block;width:100%;height:150px;overflow:visible}
+.pu-axis{stroke:var(--ui-stroke-tertiary)}
+.pu-bar{fill:url(#pu-grad-bar)}
+.pu-bar-hover{fill:color-mix(in srgb,var(--ui-text-tertiary) 60%,transparent)}
+.pu-stop-bar-a{stop-color:var(--ui-text-tertiary);stop-opacity:.38}.pu-stop-bar-b{stop-color:var(--ui-text-tertiary);stop-opacity:.08}
+.pu-stop-area-a{stop-color:var(--ui-accent);stop-opacity:.42}.pu-stop-area-b{stop-color:var(--ui-accent);stop-opacity:0}
+.pu-area{fill:url(#pu-grad-area)}
+.pu-line{fill:none;stroke:var(--ui-accent);stroke-width:2;filter:drop-shadow(0 0 var(--pu-blur-sm) color-mix(in srgb,var(--ui-accent) 70%,transparent))}
+.pu-hit{fill:transparent;cursor:crosshair;outline:none}
+.pu-hit:focus-visible{fill:color-mix(in srgb,var(--ui-accent) 18%,transparent)}
+.pu-dot{position:absolute;width:9px;height:9px;border-radius:50%;background:var(--ui-bg-card);border:2px solid var(--ui-accent);transform:translate(-50%,-50%);pointer-events:none;box-shadow:0 0 var(--pu-blur) color-mix(in srgb,var(--ui-accent) 60%,transparent)}
+.pu-days{display:grid;margin-top:4px;font-size:10px;text-align:center;color:var(--ui-text-quaternary);font-variant-numeric:tabular-nums}
+.pu-days span{overflow:visible;white-space:nowrap}
+.pu-tip{position:absolute;top:0;z-index:5;pointer-events:none;transform:translate(-50%,0);white-space:nowrap;font-size:12px;color:var(--ui-text-secondary);
+  background:var(--ui-bg-elevated);border:1px solid var(--ui-stroke-secondary);border-radius:8px;padding:6px 9px;box-shadow:0 8px 24px color-mix(in srgb,var(--ui-base) 16%,transparent)}
+.pu-tip-start{transform:translate(0,0)}.pu-tip-end{transform:translate(-100%,0)}
+
+.pu-h2{font-size:18px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ui-text-secondary);margin:30px 0 4px}
+.pu-note{font-size:12px;color:var(--ui-text-tertiary);margin:0 0 12px}
+.pu-chips-wrap+.pu-note{margin-top:12px}
+.pu-two{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:14px}
+.pu-panel{border-radius:18px;padding:6px 18px;border:1px solid var(--ui-stroke-tertiary);background:color-mix(in srgb,var(--ui-base) 2.5%,var(--ui-bg-card))}
+.pu-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;align-items:baseline;padding:9px 0;border-bottom:1px solid var(--ui-stroke-tertiary)}
+.pu-row:last-child{border-bottom:0}
+.pu-row-meta{font-size:12.5px;color:var(--ui-text-secondary);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.pu-row-note{grid-column:1/-1;font-size:12px;color:var(--ui-text-tertiary)}
+.pu-track{grid-column:1/-1;height:5px;border-radius:3px;overflow:hidden;background:color-mix(in srgb,var(--ui-base) 6%,transparent)}
+.pu-track b{--pu-c:var(--ui-accent);display:block;height:100%;border-radius:3px;background:linear-gradient(90deg,var(--ui-accent),var(--ui-blue));box-shadow:0 0 var(--pu-blur) color-mix(in srgb,var(--pu-c) 55%,transparent)}
+.pu-statgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(9.5rem,1fr));gap:12px 20px;padding:12px 0}
+.pu-statgrid .pu-stat b{font-size:18px}
+
+.pu-intro{margin:0 0 14px;font-size:12.5px;color:var(--ui-text-tertiary)}
+.pu-tiles{display:grid;gap:14px}
+.pu-tile{border-radius:18px;padding:20px;border:1px solid var(--ui-stroke-secondary);background:linear-gradient(180deg,color-mix(in srgb,var(--ui-base) 4%,var(--ui-bg-card)),var(--ui-bg-card))}
+.pu-tile-h{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:20px;align-items:start}
+.pu-tile-title{margin:0 0 6px;font-size:19px;font-weight:600;letter-spacing:.03em;text-transform:uppercase}
+.pu-tile-desc{margin:0;font-size:13px;color:var(--ui-text-tertiary)}
+.pu-numbox,.pu-input{height:32px;border:1px solid var(--ui-stroke-secondary);border-radius:8px;
+  background:color-mix(in srgb,var(--ui-base) 5%,transparent);padding:0 10px;transition:border-color .15s,box-shadow .15s}
+.pu-numbox{width:6rem;flex:none;text-align:right;font-variant-numeric:tabular-nums}
+.pu-numbox:focus,.pu-input:focus{outline:none;border-color:var(--ui-accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--ui-accent) 25%,transparent)}
+.pu-savebar{position:sticky;bottom:16px;z-index:3;display:grid;gap:10px;margin-top:18px;padding:12px 14px 12px 18px;border-radius:16px;
+  background:var(--ui-bg-elevated);border:1px solid var(--ui-stroke-secondary)}
+.pu-savebar-dirty{border-color:color-mix(in srgb,var(--ui-accent) 45%,transparent);box-shadow:var(--pu-glow);
+  background:linear-gradient(135deg,color-mix(in srgb,var(--ui-accent) 20%,var(--ui-bg-elevated)),var(--ui-bg-elevated))}
+.pu-savebar-row{display:flex;flex-wrap:wrap;align-items:center;gap:10px 12px}
+.pu-savebar-text{display:grid;gap:2px;margin-right:auto;min-width:0;font-size:13px}
+.pu-savebar-text span{font-size:12.5px;color:var(--ui-text-secondary)}
+.pu-savebar-dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--pu-warn);box-shadow:0 0 var(--pu-blur-sm) var(--pu-warn)}
+
+@container pu (max-width:719px){
+  .pu-hero{padding:18px 16px 12px}
+  .pu-two,.pu-row{grid-template-columns:minmax(0,1fr)}
+  .pu-row-meta{text-align:left;white-space:normal}
+}
+@media (prefers-reduced-motion:reduce){
+  .pu-root,.pu-root *{animation:none!important;transition:none!important}
+}
+`
+
+/** Add the plugin stylesheet once (a hot reload replaces the old copy); returns the remover for onDispose. */
+function injectStyles(doc = globalThis.document) {
+  if (!doc || !doc.head || typeof doc.createElement !== 'function') return () => {}
+  const old = doc.getElementById?.(STYLE_ID)
+  if (old) old.remove()
+  const el = doc.createElement('style')
+  el.id = STYLE_ID
+  el.textContent = CSS
+  doc.head.appendChild(el)
+  return () => { if (el.parentNode) el.remove() }
+}
+
+// ── usage trends (Settings page only): pure helpers ───────────────────────────
+// GET /usage: 30 local days, rows per (day, profile, provider, model). Day strings are printed as given.
+
+const USAGE_TRENDS_KEY = ['plan-usage-trends']
+const TOP_N = 8
+const TOKEN_FIELDS = ['input', 'output', 'cache_read', 'cache_write', 'reasoning']
+const COST_STATUSES = ['actual', 'estimated', 'included', 'unknown']
+const STATUS_WORDS = { missing: 'no database yet', busy: 'busy', unreadable: 'unreadable', skipped: 'skipped' }
+const CAVEAT = 'Counted on the day each chat started. A chat that runs for several days shows all its usage on its first day; chats started before this window are not included. Includes background tasks (compression, titles, vision).'
+
+const USAGE_COPY = {
+  loading: 'Loading 30-day usage…',
+  error: 'Could not load usage. Try Refresh.',
+  unsupported: reason => `Usage trends are not available here: ${reason || 'this Hermes is too old'}.`,
+  note_busy: 'Another request is reading usage right now. Try Refresh in a moment.',
+  none: 'No profile could be read, so there is no usage to show.',
+  missing: 'This profile has no session database yet. Usage appears after its first chat.',
+  busy: 'This profile’s database was busy. Try Refresh in a moment.',
+  unreadable: 'This profile’s database could not be read.',
+  skipped: 'This profile was skipped to keep the page fast. Try Refresh.',
+  zero: 'No usage in the last 30 days.',
+}
+const USAGE_NOTES = {
+  partial: 'Some profiles were skipped to keep this page fast, so totals may be low. Refresh to try again.',
+  truncated: 'Smaller models are grouped as “other” to keep this page light.',
+  profiles_capped: 'Only the first 12 profiles are read.',
+  profiles_unreadable: 'Other profiles could not be listed, so only this one is shown.',
+}
+
+const num = v => (Number.isFinite(Number(v)) ? Number(v) : 0)
+
+function fmtTok(n) {
+  const v = Number(n)
+  if (n === null || n === undefined || n === '' || !Number.isFinite(v)) return '—'
+  const a = Math.abs(v)
+  let s
+  if (a < 1000) s = String(Math.round(a))
+  else if (a < 10_000) s = `${(a / 1000).toFixed(1).replace(/\.0$/, '')}k`
+  else if (a < 999_500) s = `${Math.round(a / 1000)}k`
+  else if (a < 100_000_000) s = `${(a / 1e6).toFixed(1).replace(/\.0$/, '')}M`
+  else s = `${Math.round(a / 1e6)}M`
+  return v < 0 && s !== '0' ? `-${s}` : s
+}
+
+const fmtCount = n => (Number.isFinite(Number(n)) ? Math.round(Number(n)).toLocaleString('en-US') : '—')
+const plural = (n, one, many = `${one}s`) => `${fmtCount(n)} ${Math.round(Number(n)) === 1 ? one : many}`
+
+function usd(v) {
+  const x = num(v)
+  if (x > 0 && x < 0.01) return '<$0.01'
+  return `$${x.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+}
+
+const rowTokens = r => TOKEN_FIELDS.reduce((s, k) => s + num(r?.[k]), 0)
+
+function emptyTotals() {
+  return { calls: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0, tokens: 0, est_cost: 0, actual_cost: 0,
+    tok_by_status: { actual: 0, estimated: 0, included: 0, unknown: 0 } }
+}
+
+function addRow(t, r) {
+  t.calls += num(r?.calls)
+  for (const k of TOKEN_FIELDS) t[k] += num(r?.[k])
+  t.tokens += rowTokens(r)
+  t.est_cost += num(r?.est_cost)
+  t.actual_cost += Math.max(0, num(r?.actual_cost))
+  for (const k of COST_STATUSES) t.tok_by_status[k] += num(r?.tok_by_status?.[k])
+  return t
+}
+
+const sumRows = rows => (rows || []).reduce(addRow, emptyTotals())
+
+/** Profile view: one profile's rows. Provider view: one provider's rows over every profile. */
+function viewRows(data, view, pick) {
+  const key = view === 'provider' ? 'provider' : 'profile'
+  return (Array.isArray(data?.rows) ? data.rows : []).filter(r => r && r[key] === pick)
+}
+
+/** One totals object per day string, oldest first; rows outside `days` are ignored. */
+function dailyTotals(rows, days) {
+  const out = (Array.isArray(days) ? days : []).map(day => ({ day: String(day), ...emptyTotals() }))
+  for (const r of rows || []) {
+    const i = Number(r?.d)
+    if (Number.isInteger(i) && out[i]) addRow(out[i], r)
+  }
+  return out
+}
+
+/** Top N groups by tokens: provider · model (Profile view) or profile · model (Provider view). */
+function breakdown(rows, view, n = TOP_N) {
+  const groups = new Map()
+  for (const r of rows || []) {
+    const name = `${view === 'provider' ? r.profile : r.provider} · ${r.model}`
+    groups.set(name, addRow(groups.get(name) || { name, ...emptyTotals() }, r))
+  }
+  const all = [...groups.values()].sort((a, b) => b.tokens - a.tokens || b.calls - a.calls || (a.name < b.name ? -1 : 1))
+  return { top: all.slice(0, n), more: Math.max(0, all.length - n), max: all.length ? all[0].tokens : 0 }
+}
+
+/** Chip row: every profile in the payload, or the providers seen in rows (most tokens first). */
+function chipOptions(data, view) {
+  if (view !== 'provider') return (Array.isArray(data?.profiles) ? data.profiles : []).map(p => p.name)
+  const tok = new Map()
+  for (const r of Array.isArray(data?.rows) ? data.rows : []) tok.set(r.provider, (tok.get(r.provider) || 0) + rowTokens(r))
+  return [...tok.keys()].sort((a, b) => tok.get(b) - tok.get(a) || (a < b ? -1 : 1))
+}
+
+function defaultPick(data, view) {
+  const opts = chipOptions(data, view)
+  if (view !== 'provider') return (data?.profiles || []).find(p => p.active)?.name ?? opts[0] ?? null
+  return opts[0] ?? null
+}
+
+/** Cost tile (M3): an API-price estimate, never Admin spend. */
+function costView(t) {
+  const s = t?.tok_by_status || {}
+  const [act, est, inc, unk] = COST_STATUSES.map(k => num(s[k]))
+  const total = act + est + inc + unk
+  let value
+  if (total > 0 && inc === total) value = 'included in plan'
+  else if (total > 0 && unk === total) value = 'not priced'
+  else if (unk > 0) value = `${usd(t.est_cost)} + ${fmtTok(unk)} tokens not priced`
+  else value = usd(t?.est_cost)
+  const sub = [num(t?.actual_cost) > 0 ? `actual ${usd(t.actual_cost)}` : null,
+    inc > 0 && inc < total ? `${fmtTok(inc)} tokens included in plan` : null].filter(Boolean).join(' · ')
+  return { label: 'API-price estimate', value, sub }
+}
+
+/** Which message (if any) replaces the usage body, plus the notes shown above it. */
+function usageState({ data, error, view, pick }) {
+  if (!data) return error ? { kind: 'error', text: `${USAGE_COPY.error} (${error?.message || error})`, notes: [] }
+    : { kind: 'loading', text: USAGE_COPY.loading, notes: [] }
+  if (data.supported === false) return { kind: 'unsupported', text: USAGE_COPY.unsupported(data.reason), notes: [] }
+  if (data.note === 'busy') return { kind: 'note_busy', text: USAGE_COPY.note_busy, notes: [] }
+  const profiles = Array.isArray(data.profiles) ? data.profiles : []
+  const notes = ['partial', 'truncated'].filter(k => data[k]).map(k => USAGE_NOTES[k])
+  if (data.note && USAGE_NOTES[data.note]) notes.push(USAGE_NOTES[data.note])
+  if (!profiles.some(p => p.status === 'ok' || p.status === 'no_data')) return { kind: 'none', text: USAGE_COPY.none, notes }
+  if (view === 'provider') {
+    const unread = profiles.filter(p => STATUS_WORDS[p.status])
+    if (unread.length) notes.push(`Not included: ${unread.map(p => `${p.name} (${STATUS_WORDS[p.status]})`).join(', ')}.`)
+  } else {
+    const p = profiles.find(x => x.name === pick)
+    if (p && STATUS_WORDS[p.status]) return { kind: p.status, text: USAGE_COPY[p.status], notes }
+  }
+  const t = sumRows(viewRows(data, view, pick))
+  if (!(t.tokens > 0 || t.calls > 0)) return { kind: 'zero', text: USAGE_COPY.zero, notes }
+  return { kind: 'ok', text: '', notes }
+}
+
+/** Bars = calls per day, line/area = tokens per day, in a w x h viewBox (RTU geometry). */
+function chartModel(daily, { w = 640, h = 150, pt = 12, pb = 2 } = {}) {
+  const vals = (Array.isArray(daily) ? daily : []).map(d => ({ bar: Math.max(0, num(d?.calls)), eq: Math.max(0, num(d?.tokens)) }))
+  const n = vals.length
+  if (!n) return { n: 0, w, h, bars: [], points: [], line: '', area: '', maxBar: 0, maxEq: 0 }
+  const maxBar = Math.max(...vals.map(v => v.bar))
+  const maxEq = Math.max(...vals.map(v => v.eq))
+  const bw = w / n
+  const ih = h - pt - pb
+  const base = h - pb
+  const bars = vals.map((v, i) => {
+    const bh = maxBar > 0 ? (ih * v.bar) / maxBar : 0
+    return { i, x: r1(i * bw + bw * 0.2), w: r1(bw * 0.6), y: r1(base - bh), h: r1(bh) }
+  })
+  const points = vals.map((v, i) => [r1(i * bw + bw / 2), r1(maxEq > 0 ? pt + ih * (1 - v.eq / maxEq) : base)])
+  const line = points.map((p, i) => `${i ? 'L' : 'M'}${p[0]} ${p[1]}`).join(' ')
+  const area = `${line} L${points[n - 1][0]} ${base} L${points[0][0]} ${base} Z`
+  return { n, w, h, bars, points, line, area, maxBar, maxEq }
+}
+
+const r1 = x => Math.round(x * 10) / 10
+
+/** 'MM-DD' every k-th day counted back from the newest, '' elsewhere. */
+function dayLabels(days) {
+  const list = Array.isArray(days) ? days : []
+  const n = list.length
+  const k = n <= 8 ? 1 : n <= 16 ? 2 : Math.ceil(n / 8)
+  return list.map((d, i) => ((n - 1 - i) % k === 0 ? String(d || '').slice(5) : ''))
+}
+
+function dayTip(d) {
+  if (!d) return ''
+  if (!(d.tokens > 0 || d.calls > 0)) return `${d.day} · no usage`
+  return `${d.day} · ${fmtTok(d.tokens)} tokens (in ${fmtTok(d.input)}, out ${fmtTok(d.output)}, cache ${fmtTok(d.cache_read + d.cache_write)}) · ${plural(d.calls, 'call')}`
+}
+
+const tipAlign = (i, n) => (n > 2 && i < n * 0.15 ? 'start' : n > 2 && i > n * 0.85 - 1 ? 'end' : 'center')
+
+// Provider view: live plan data beside a database provider, from /status + model.options only (M4).
+const LIVE_MAP = { anthropic: ['claude', 'api'], 'openai-codex': ['codex'], openai: ['api'], [CLAUDE_CODE]: ['claude_code'], nous: ['nous'] }
+const ACCOUNTS_LABEL = 'this profile’s accounts'
+const ORG_LABEL = 'organisation, month to date (UTC)'
+const NO_LIVE = 'No live plan data for this provider'
+const LIVE_OFF = 'Switched off in the settings below'
+
+function liveAccount(a, slug) {
+  const ws = (a.windows || []).map(w => fixWindow(w, a.key))
+  const acct = ws.filter(w => windowScope(w, slug) === 'account')
+  const shown = acct.length ? acct : ws
+  const meta = shown.length ? shown.map(w => `${w.short || shortLabel(w.label)} ${fmtPct(w.used_percent)}`).join(' · ')
+    : a.state === 'limited' ? 'limit reached' : a.state === 'unavailable' ? 'signed out' : 'no usage data yet'
+  return `${a.name}: ${meta}`
+}
+
+/** Pure: [{ title, label, off, items }] for one provider slug; [] = no live data. Gauge % only, never tokens. */
+function liveGroups(slug, { status, options, config } = {}) {
+  const on = sec => !!config?.config?.sections?.[sec]
+  const out = []
+  for (const sec of LIVE_MAP[slug] || []) {
+    const g = { title: sec === 'api' ? SECTION_META.api.title : SECTION_META[sec].title, label: ACCOUNTS_LABEL, off: !on(sec), items: [] }
+    if (sec === 'api') {
+      if (!(config?.api_keys || []).some(k => k.provider === slug && k.present)) continue  // Admin spend only when a key is set
+      g.label = ORG_LABEL
+      if (!g.off) g.items = (status?.api?.keys || []).filter(k => k.provider === slug)
+        .map(k => `${k.name}: ${k.loading ? 'loading…' : k.ok ? money(k.month_to_date_usd) : k.error || 'unavailable'}`)
+    } else if (sec === 'nous') {
+      const m = g.off || !status?.nous ? null : nousChipModel(status.nous, options)
+      g.label = m ? m.lines[0] : ''
+      if (m) g.items = [m.text.replace(/^Nous\s*/, '') || '—']
+      else if (!g.off && status?.nous) g.items = ['not signed in to Nous']
+    } else if (!g.off) {
+      const v = sectionView(status, options, sec)
+      if (v && !v.ok) g.items = [v.error || 'unavailable']
+      else if (v) g.items = v.accounts.filter(a => a.enabled && !a.duplicate && !a.api_key).map(a => liveAccount(a, SLUG[sec]))
+    }
+    out.push(g)
+  }
+  return out
+}
+
+// ── usage trends: components ──────────────────────────────────────────────────
+
+const stat = (label, value, small) => jsxs('div', { className: 'pu-stat', children: [label, jsx('b', { children: value }), small ? jsx('small', { children: small }) : null] })
+
+function UsageChart({ daily, tz }) {
+  const [hover, setHover] = useState(null)
+  const m = chartModel(daily)
+  if (!m.n) return null
+  const last = m.points[m.n - 1]
+  const align = hover === null ? 'center' : tipAlign(hover, m.n)
+  const stop = (offset, className) => jsx('stop', { offset, className })
+  return jsxs('div', { className: 'pu-chart', children: [
+    jsxs('div', { className: 'pu-legend', children: [
+      jsx('span', { className: 'pu-legend-line', children: 'Tokens per day' }),
+      jsx('span', { className: 'pu-legend-bar', children: 'Calls per day' }),
+    ] }),
+    jsxs('div', { className: 'pu-plot', onMouseLeave: () => setHover(null), children: [
+      jsxs('svg', { viewBox: `0 0 ${m.w} ${m.h}`, preserveAspectRatio: 'none', role: 'group', 'aria-label': 'Tokens and calls per day, last 30 days',
+        children: [
+          jsxs('defs', { children: [
+            jsxs('linearGradient', { id: 'pu-grad-area', x1: 0, y1: 0, x2: 0, y2: 1, children: [stop(0, 'pu-stop-area-a'), stop(1, 'pu-stop-area-b')] }),
+            jsxs('linearGradient', { id: 'pu-grad-bar', x1: 0, y1: 0, x2: 0, y2: 1, children: [stop(0, 'pu-stop-bar-a'), stop(1, 'pu-stop-bar-b')] }),
+          ] }),
+          jsx('line', { className: 'pu-axis', x1: 0, x2: m.w, y1: m.h - 2, y2: m.h - 2, vectorEffect: 'non-scaling-stroke' }),
+          jsx('g', { children: m.bars.map(b => jsx('rect', { className: cn('pu-bar', hover === b.i && 'pu-bar-hover'), x: b.x, y: b.y, width: b.w, height: b.h, rx: 3 }, `b${b.i}`)) }),
+          m.maxEq > 0 ? jsx('path', { className: 'pu-area', d: m.area }) : null,
+          m.maxEq > 0 ? jsx('path', { className: 'pu-line', d: m.line, vectorEffect: 'non-scaling-stroke' }) : null,
+          jsx('g', { children: m.bars.map(b => jsx('rect', { className: 'pu-hit', x: r1((b.i * m.w) / m.n), y: 0, width: r1(m.w / m.n), height: m.h,
+            tabIndex: 0, role: 'img', 'aria-label': dayTip(daily[b.i]),
+            onMouseEnter: () => setHover(b.i), onFocus: () => setHover(b.i), onBlur: () => setHover(null) }, `h${b.i}`)) }),
+        ] }),
+      m.maxEq > 0 ? jsx('span', { className: 'pu-dot', style: { left: `${(last[0] / m.w) * 100}%`, top: `${last[1]}px` } }) : null,
+      hover !== null ? jsx('div', { className: cn('pu-tip', align === 'start' && 'pu-tip-start', align === 'end' && 'pu-tip-end'), 'aria-hidden': 'true',
+        style: { left: `${((hover + (align === 'start' ? 0 : align === 'end' ? 1 : 0.5)) / m.n) * 100}%` }, children: dayTip(daily[hover]) }) : null,
+    ] }),
+    jsx('div', { className: 'pu-days', style: { gridTemplateColumns: `repeat(${m.n}, minmax(0, 1fr))` },
+      children: dayLabels(daily.map(d => d.day)).map((l, i) => jsx('span', { children: l }, i)) }),
+    jsx('p', { className: 'pu-caption', children: `${CAVEAT} Days in ${tz || 'local time'}.` }),
+  ] })
+}
+
+function Breakdown({ rows, view }) {
+  const b = breakdown(rows, view)
+  return jsxs('div', { children: [
+    jsx('h2', { className: 'pu-h2', children: view === 'provider' ? 'By profile and model' : 'By provider and model' }),
+    jsxs('div', { className: 'pu-panel', children: [
+      ...b.top.map(g => jsxs('div', { className: 'pu-row', children: [
+        jsx('span', { className: 'pu-code', title: g.name, children: g.name }),
+        jsx('span', { className: 'pu-row-meta', children: `${fmtTok(g.tokens)} tok · ${plural(g.calls, 'call')} · ${costView(g).value}` }),
+        jsx('div', { className: 'pu-track', children: jsx('b', { style: { width: `${b.max ? Math.min(100, (g.tokens / b.max) * 100) : 0}%` } }) }),
+      ] }, g.name)),
+      b.more ? jsx('div', { className: 'pu-empty', children: `+ ${plural(b.more, 'smaller row')}` }) : null,
+    ] }),
+  ] })
+}
+
+function LivePanel({ slug, status, options, config }) {
+  const groups = liveGroups(slug, { status, options, config })
+  return jsxs('div', { children: [
+    jsx('h2', { className: 'pu-h2', children: 'Live plan data' }),
+    jsx('div', { className: 'pu-panel', children: groups.length ? groups.map(g => jsxs('div', { className: 'pu-row', children: [
+      jsx('b', { children: g.title }),
+      jsx('span', { className: 'pu-row-meta', children: g.label }),
+      ...(g.off ? [LIVE_OFF] : g.items.length ? g.items : ['No live data yet'])
+        .map((t, i) => jsx('span', { className: 'pu-row-note', children: t }, i)),
+    ] }, g.title)) : jsx('div', { className: 'pu-empty', children: NO_LIVE }) }),
+  ] })
+}
+
+function UsageSection({ config }) {
+  const profile = useProfile()
+  const key = scoped(USAGE_TRENDS_KEY, profile)
+  const q = useQuery({ queryKey: key, queryFn: () => _rest('/usage', { timeoutMs: 30_000 }), staleTime: 300_000, refetchOnWindowFocus: false })
+  // The chips' own cache entries (no fetch from here): live gauges for the Provider view.
+  const { data: status } = useQuery({ queryKey: scoped(STATUS_KEY, profile), queryFn: () => _rest('/status'), enabled: false })
+  const { data: options } = useQuery({ queryKey: scoped(USAGE_KEY, profile), queryFn: () => host.request('model.options', {}), enabled: false })
+  const [view, setView] = useState('profile')
+  const [picks, setPicks] = useState({})
+  const [busy, setBusy] = useState(false)
+  const data = q.data
+  const opts = data && data.supported !== false ? chipOptions(data, view) : []
+  const pick = opts.includes(picks[view]) ? picks[view] : defaultPick(data, view)
+  const st = usageState({ data, error: q.error, view, pick })
+  const rows = st.kind === 'ok' ? viewRows(data, view, pick) : []
+  const t = sumRows(rows)
+  const cost = costView(t)
+
+  async function refresh() {
+    setBusy(true)
+    try { queryClient.setQueryData(key, await _rest('/usage?force=1', { timeoutMs: 30_000 })) }
+    catch (e) { host.notify({ kind: 'error', message: `Could not refresh usage: ${e?.message || e}` }) }
+    finally { setBusy(false) }
+  }
+
+  const label = view === 'provider' ? 'Provider' : 'Profile'
+  return jsxs(Fragment, { children: [
+    jsxs('section', { className: 'pu-hero', 'aria-label': 'Usage, last 30 days', children: [
+      jsxs('div', { className: 'pu-hero-top', children: [
+        jsx('div', { className: 'pu-eyebrow', children: 'Usage · last 30 days' }),
+        jsxs('div', { className: 'pu-toolbar', children: [
+          jsx('div', { className: 'pu-chips', role: 'group', 'aria-label': 'Group usage by', children: ['profile', 'provider'].map(v => jsx('button', {
+            type: 'button', className: 'pu-chip', 'aria-pressed': v === view ? 'true' : 'false', onClick: () => setView(v),
+            children: v === 'provider' ? 'Provider' : 'Profile' }, v)) }),
+          jsx(Button, { variant: 'ghost', size: 'sm', 'aria-label': 'Refresh usage', title: 'Refresh usage', disabled: busy, onClick: refresh, children: jsx(Codicon, { name: 'refresh' }) }),
+        ] }),
+      ] }),
+      opts.length ? jsx('div', { className: 'pu-chips pu-chips-wrap', role: 'group', 'aria-label': label, children: opts.map(o => jsx('button', {
+        type: 'button', className: 'pu-chip', title: o, 'aria-pressed': o === pick ? 'true' : 'false',
+        onClick: () => setPicks(p => ({ ...p, [view]: o })), children: o }, o)) }) : null,
+      ...st.notes.map(n => jsx('p', { className: 'pu-note', children: n }, n)),
+      st.kind === 'ok' ? jsxs('div', { className: 'pu-statgrid', children: [
+        stat('Tokens in', fmtTok(t.input)),
+        stat('Tokens out', fmtTok(t.output), t.reasoning ? `${fmtTok(t.reasoning)} reasoning` : null),
+        stat('Cache', fmtTok(t.cache_read + t.cache_write), `read ${fmtTok(t.cache_read)} · write ${fmtTok(t.cache_write)}`),
+        stat('Calls', fmtCount(t.calls)),
+        stat(cost.label, cost.value, cost.sub || null),
+      ] }) : jsx('div', { className: 'pu-empty', role: 'status', children: st.text }),
+      st.kind === 'ok' ? jsx(UsageChart, { daily: dailyTotals(rows, data.days), tz: data.tz }) : null,
+    ] }),
+    view === 'provider' && pick
+      ? jsxs('div', { className: 'pu-two', children: [st.kind === 'ok' ? jsx(Breakdown, { rows, view }) : jsx('div', {}),
+        jsx(LivePanel, { slug: pick, status, options, config })] })
+      : st.kind === 'ok' ? jsx(Breakdown, { rows, view }) : null,
+  ] })
+}
+
 // ── settings page (Settings -> Plugins -> Plan Usage) ─────────────────────────
 
 const SECTION_META = {
@@ -614,13 +1093,44 @@ function ItemRow({ on, onToggle, value, placeholder, onName, caption, extra }) {
       jsxs('div', {
         className: 'grid min-w-0 flex-1 gap-1',
         children: [
-          jsx(Input, { value, placeholder, maxLength: 40, onChange: e => onName(e.target.value), 'aria-label': `Display name for ${placeholder}` }),
+          jsx(Input, { className: 'pu-input', value, placeholder, maxLength: 40, onChange: e => onName(e.target.value), 'aria-label': `Display name for ${placeholder}` }),
           jsx('div', { className: cn('truncate', CAPTION), children: caption })
         ]
       }),
       extra ? jsx('div', { className: 'pt-1.5', children: extra }) : null
     ]
   })
+}
+
+function Tile({ title, desc, action, children }) {
+  return jsxs('section', { className: 'pu-tile', children: [
+    jsxs('div', { className: 'pu-tile-h', children: [
+      jsxs('div', { children: [jsx('h3', { className: 'pu-tile-title', children: title }), jsx('p', { className: 'pu-tile-desc', children: desc })] }),
+      action || null,
+    ] }),
+    children,
+  ] })
+}
+
+/** Nearest scrolling ancestor's bottom padding: sticky stops above it (Settings' scroller has pb-20). */
+function scrollPadBottom(el) {
+  for (let p = el?.parentElement; p; p = p.parentElement) {
+    const s = getComputedStyle(p)
+    if (/(auto|scroll)/.test(s.overflowY)) return parseFloat(s.paddingBottom) || 0
+  }
+  return 0
+}
+
+function fitSaveBar(el) { if (el) el.style.bottom = `${16 - scrollPadBottom(el)}px` }
+
+function SaveBar({ saving, onDiscard, onSave }) {
+  return jsx('div', { ref: fitSaveBar, className: 'pu-savebar pu-savebar-dirty', role: 'region', 'aria-label': 'Unsaved changes', children: jsxs('div', {
+    className: 'pu-savebar-row', children: [
+      jsx('span', { className: 'pu-savebar-dot', 'aria-hidden': 'true' }),
+      jsxs('div', { className: 'pu-savebar-text', children: [jsx('b', { children: 'Unsaved changes' }), jsx('span', { children: 'Settings apply to every Hermes profile.' })] }),
+      jsx(Button, { variant: 'outline', size: 'sm', disabled: saving, onClick: onDiscard, children: 'Discard' }),
+      jsx(Button, { size: 'sm', disabled: saving, onClick: onSave, children: saving ? 'Saving…' : 'Save' }),
+    ] }) })
 }
 
 function SettingsPage() {
@@ -714,11 +1224,12 @@ function SettingsPage() {
 
   function section(id, children) {
     const meta = SECTION_META[id]
-    return jsx(ToggleRow, {
-      key: id, wide: true, label: meta.title,
-      description: SECTION_HELP[id] ? `${meta.sub}. ${SECTION_HELP[id]}` : meta.sub,
-      checked: !!draft.sections[id], onChange: v => set(d => { d.sections[id] = !!v }),
-      below: children && draft.sections[id] ? jsx('div', { className: 'mt-3 grid gap-3', children }) : null
+    const on = !!draft.sections[id]
+    return jsx(Tile, {
+      key: id, title: meta.title,
+      desc: SECTION_HELP[id] ? `${meta.sub}. ${SECTION_HELP[id]}` : meta.sub,
+      action: jsx(Switch, { checked: on, onCheckedChange: v => set(d => { d.sections[id] = !!v }), 'aria-label': `Show ${meta.title}` }),
+      children: children && on ? jsx('div', { className: 'mt-3 grid gap-3', children }) : null
     })
   }
 
@@ -729,41 +1240,46 @@ function SettingsPage() {
   if (!draft) return jsx('div', { className: 'py-6 text-sm text-(--ui-text-tertiary)', children: 'Loading…' })
 
   return jsxs('div', {
-    className: 'grid gap-1',
+    className: 'pu-root',
     children: [
-      jsx('div', { className: 'pb-2 text-xs text-(--ui-text-tertiary)',
-        children: 'Choose what shows in the status bar. These settings are shared by every Hermes profile; no secrets are stored here.' }),
-      section('nous'),
-      section('codex', accountRows('codex')),
-      section('claude', accountRows('claude')),
-      section('claude_code', accountRows('claude_code')),
-      section('api', keyRows()),
-      jsx(ToggleRow, {
-        wide: true, label: 'Almost-out warnings',
-        description: `Pop up a warning when the default account passes ${WARN_AT}% of a limit. Off by default: the chips already show it. Account-switch and all-out warnings always show.`,
-        checked: !!draft.warn_near_limit, onChange: v => set(d => { d.warn_near_limit = !!v })
-      }),
-      jsx(ListRow, {
-        title: 'Refresh', description: 'How often the status bar asks for new numbers (60–600 seconds; Hermes hides usage older than 15 minutes).',
-        action: jsx(Input, { className: 'w-24', type: 'number', min: 60, max: 600, value: draft.poll_seconds, 'aria-label': 'Poll interval in seconds',
-          onChange: e => { const v = parseInt(e.target.value, 10); set(d => { d.poll_seconds = Number.isFinite(v) ? v : 120 }) } })
-      }),
-      jsxs('div', {
-        className: 'flex justify-end gap-2 border-t border-(--ui-stroke-secondary) pt-3',
-        children: [
-          jsx(Button, { variant: 'ghost', disabled: !dirty || saving, onClick: () => setDraft(JSON.parse(JSON.stringify(data.config))), children: 'Discard' }),
-          jsx(Button, { disabled: saving || !dirty, onClick: save, children: saving ? 'Saving…' : 'Save' })
-        ]
-      })
+      jsxs('header', { className: 'pu-head', children: [
+        jsx('div', { className: 'pu-eyebrow', children: 'Plan Usage' }),
+        jsx('h1', { className: 'pu-title', children: 'Usage and plans' }),
+        jsx('div', { className: 'pu-caption', children: 'Tokens and calls from every profile’s session records, then what shows in the status bar.' }),
+      ] }),
+      jsx(UsageSection, { config: data }),
+      jsx('h2', { className: 'pu-h2', children: 'Status bar' }),
+      jsx('p', { className: 'pu-intro', children: 'Choose what shows in the status bar. These settings are shared by every Hermes profile; no secrets are stored here.' }),
+      jsxs('div', { className: 'pu-tiles', children: [
+        section('nous'),
+        section('codex', accountRows('codex')),
+        section('claude', accountRows('claude')),
+        section('claude_code', accountRows('claude_code')),
+        section('api', keyRows()),
+        jsx(Tile, {
+          title: 'Almost-out warnings',
+          desc: `Pop up a warning when the default account passes ${WARN_AT}% of a limit. Off by default: the chips already show it. Account-switch and all-out warnings always show.`,
+          action: jsx(Switch, { checked: !!draft.warn_near_limit, onCheckedChange: v => set(d => { d.warn_near_limit = !!v }), 'aria-label': 'Almost-out warnings' })
+        }),
+        jsx(Tile, {
+          title: 'Refresh', desc: 'How often the status bar asks for new numbers (60–600 seconds; Hermes hides usage older than 15 minutes).',
+          action: jsx(Input, { className: 'pu-numbox', type: 'number', min: 60, max: 600, value: draft.poll_seconds, 'aria-label': 'Poll interval in seconds',
+            onChange: e => { const v = parseInt(e.target.value, 10); set(d => { d.poll_seconds = Number.isFinite(v) ? v : 120 }) } })
+        }),
+      ] }),
+      dirty ? jsx(SaveBar, { saving, onSave: save, onDiscard: () => setDraft(JSON.parse(JSON.stringify(data.config))) }) : null,
     ]
   })
 }
 
-// Pure helpers, for the offline tests (tests/js/warnings.test.mjs).
+// Pure helpers, for the offline tests (tests/js/*.test.mjs).
 export const _test = {
   warnMark, alreadyWarned, fallbackWarnings, joinUsage, currentProfile, scoped, openSettings, shortLabel, nousWindows,
   nousChipModel, fixWindow, poolOrder, sectionView, windowScope, isLimited, fmtPct, fmtWhen, msToIso, anyLoading, pollMs,
-  rowsWaiting
+  rowsWaiting,
+  CSS, STYLE_ID, injectStyles, USAGE_TRENDS_KEY, USAGE_COPY, USAGE_NOTES, CAVEAT, NO_LIVE, LIVE_OFF, ACCOUNTS_LABEL, ORG_LABEL,
+  fmtTok, fmtCount, usd, sumRows, viewRows, dailyTotals, breakdown, chipOptions, defaultPick, costView, usageState,
+  chartModel, dayLabels, dayTip, tipAlign, liveGroups
 }
 
 export default {
@@ -773,6 +1289,8 @@ export default {
   register(ctx) {
     _rest = ctx.rest
     _storage = ctx.storage
+    const removeStyles = injectStyles()
+    if (typeof ctx.onDispose === 'function') ctx.onDispose(removeStyles)
     ctx.register({ id: 'chips', area: STATUSBAR_AREAS.right, order: 48, render: () => jsx(StatusGroup, {}) })
     // Preferences: one entry under Settings -> Plugins (the SDK's home for plugin settings).
     const page = { id: 'settings', title: 'Plan Usage', icon: 'pulse', render: () => jsx(SettingsPage, {}) }
