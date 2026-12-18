@@ -40,6 +40,14 @@ test('stylesheet: theme tokens only, no endless animation, no backdrop blur, red
   assert.doesNotMatch(t.CSS, /@container pu \(min-width/)   // RTU's head right padding is not copied
 })
 
+test('push alerts: the threshold field opens with a short transition and is hidden when closed', () => {
+  assert.match(t.CSS, /\.pu-alert-body\{[^}]*grid-template-rows:0fr;[^}]*visibility:hidden;[^}]*transition:grid-template-rows \.22s/)
+  assert.match(t.CSS, /\.pu-alert-open\{grid-template-rows:1fr;opacity:1;transform:none;visibility:visible/)
+  assert.match(t.CSS, /\.pu-alert-inner\{[^}]*min-height:0;overflow:hidden/)
+  assert.match(t.CSS, /\.pu-alert-warn\{color:var\(--pu-warn\)\}/)
+  assert.match(t.CSS, /\.pu-root,\.pu-root \*\{animation:none!important;transition:none!important\}/)  // reduced motion covers it
+})
+
 test('every pu- class in the CSS is used in the JS, and vice versa', () => {
   const css = cssClasses()
   const js = jsClasses()

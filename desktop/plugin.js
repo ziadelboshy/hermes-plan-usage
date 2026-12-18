@@ -9,6 +9,8 @@
  *     (ctx.rest -> /api/plugins/plan-usage/*).
  * Preferences live on the plugin's own page under Settings -> Plugins -> Plan Usage
  * (ctx.registerSettingsPage); the Admin-key form is its "Agent settings" sub-page.
+ * Phone push alerts: a "Push alerts" switch + threshold in each Settings card (GET/POST /alerts, saved at
+ * once); after each status poll the shown rows go to POST /alerts/evaluate when any alert is on.
  * No secret ever reaches the renderer.
  */
 import {
@@ -536,11 +538,247 @@ function rowsWaiting(views) {
     a.state === 'unknown' && !(a.windows || []).length))
 }
 
+// ── phone push alerts (0.6.0): pure helpers ───────────────────────────────────
+// GET/POST /alerts hold one entry per Settings card (account key, `nous`, or an Admin-key env name).
+// The backend never sees plan windows itself: after each status poll the chips' joined rows are
+// POSTed to /alerts/evaluate, which decides and sends in the gateway (contract: PUSH-ALERTS-CONTRACT.md).
+
+const ALERTS_KEY = ['plan-usage-alerts']
+const ADMIN_ENVS = ['ANTHROPIC_ADMIN_KEY', 'OPENAI_ADMIN_KEY']
+const MAX_ALERT_ROWS = 200
+const PAIR_HINT = 'Pair the Hermes Mobile app first'
+const ALERT_FIELD = {
+  window: { label: 'Alert at', unit: '%', min: 1, max: 98, step: 1,
+    hint: 'Sends a phone alert once per window when usage reaches this % (1–98). 99% is built in. Re-arms when the window resets.' },
+  credit: { label: 'Alert at ≤ $', unit: '', min: 0, step: 0.01,
+    hint: 'Sends a phone alert when the balance is at or below this amount. $0 is built in. Re-arms after a top-up.' },
+  budget: { label: 'Monthly budget $', unit: '', min: 0.01, step: 0.01,
+    hint: 'Sends a phone alert at 90% and at 100% of this month-to-date (UTC) budget. Re-arms next month.' },
+}
+const ALERT_WARN_STATES = new Set(['no_phone', 'unreachable'])
+
+/** Pure: does a GET /alerts body have at least one alert switched on? */
+function anyAlertOn(resp) {
+  if (!resp || resp.supported === false || !resp.alerts || typeof resp.alerts !== 'object') return false
+  return Object.values(resp.alerts).some(a => a && a.on === true)
+}
+
+/** Pure: the alert kind a card key stands for (`nous` depends on whether Nous reports usage windows). */
+function alertKindFor(key, { nousWindows: nw = false } = {}) {
+  if (key === 'nous') return nw ? 'window' : 'credit'
+  if (ADMIN_ENVS.includes(key)) return 'budget'
+  return 'window'
+}
+
+/** Pure: the Nous card's kind from the chips' cached rows; the backend's guess when they are not there yet. */
+function nousAlertKind(status, options, resp) {
+  const n = status?.nous
+  if (n && n.ok) return nousWindows(options, n).windows.length || n.usage_window ? 'window' : 'credit'
+  const k = resp?.alerts?.nous?.kind
+  return k === 'window' || k === 'credit' ? k : 'credit'
+}
+
+/** Pure: check a typed threshold. window = whole % 1-98; credit = $ >= 0; budget = $ > 0 (cents). */
+function validateAlertValue(kind, raw) {
+  const s = String(raw ?? '').trim().replace(/^\$/, '').replace(/%$/, '')
+  if (!s) return { ok: false, error: 'Enter a value first' }
+  const v = Number(s)
+  if (!Number.isFinite(v)) return { ok: false, error: 'Enter a number' }
+  if (kind === 'window') {
+    if (!Number.isInteger(v) || v < 1 || v > 98) return { ok: false, error: 'Use a whole percent from 1 to 98 (99% is built in)' }
+    return { ok: true, value: v }
+  }
+  const cents = Math.round(v * 100) / 100
+  if (kind === 'credit') return cents >= 0 ? { ok: true, value: cents } : { ok: false, error: 'Use an amount of $0 or more' }
+  if (kind === 'budget') return cents > 0 ? { ok: true, value: cents } : { ok: false, error: 'Use a budget above $0' }
+  return { ok: false, error: 'Unknown alert type' }
+}
+
+/**
+ * Pure: everything one card's alert control shows.
+ * hidden: /alerts failed or is unsupported (older Hermes, no mobile connector) -> render nothing.
+ * disabled: no phone paired, so the switch cannot turn on (an alert already on can still be turned off).
+ * Absent entries are {on:false, value:null}; the field is prefilled with the last value, else the default.
+ * A stored value of another kind (the Nous card's $ on a credit plan vs % on a window plan) is not reused.
+ * pending: switched on locally with no valid value yet (a budget has no default): the switch shows on and
+ * the field is open, but nothing is saved until a valid value is entered (alertFieldAction).
+ */
+function alertModel(resp, key, kind, { pending = false, error = null } = {}) {
+  if (!resp || typeof resp !== 'object' || resp.supported !== true) return { hidden: true }
+  const entry = resp.alerts?.[key] || {}
+  const on = entry.on === true
+  const sameKind = !entry.kind || entry.kind === kind
+  const stored = sameKind && typeof entry.value === 'number' && Number.isFinite(entry.value) ? entry.value : null
+  const dflt = resp.defaults?.[kind]
+  const prefill = stored ?? (typeof dflt === 'number' && Number.isFinite(dflt) ? dflt : null)
+  const paired = resp.paired !== false
+  const state = entry.status?.state || (on ? 'armed' : 'off')
+  const wait = !on && !!pending && paired
+  return {
+    hidden: false, on, kind, stored, pending: wait,
+    checked: on || wait,
+    prefill: prefill === null ? '' : String(prefill),
+    showField: on || wait,
+    disabled: !paired && !on,
+    pairHint: paired ? null : (resp.pair_hint || PAIR_HINT),
+    field: ALERT_FIELD[kind] || ALERT_FIELD.window,
+    status: on ? (entry.status?.text || (paired ? '' : 'No phone paired'))
+      : wait ? (error || (kind === 'budget' ? 'Enter a monthly budget to turn this alert on' : 'Enter a value to turn this alert on')) : '',
+    warn: (on && (ALERT_WARN_STATES.has(state) || !paired)) || (wait && !!error),
+    canRearm: on && state === 'sent',
+  }
+}
+
+/** Pure: what flipping the switch does. On with a valid value -> save at once; on without one (no budget
+ *  yet) -> open the field locally ('pending', nothing saved); off while pending -> cancel; off -> save off. */
+function alertSwitchAction(m, checked, raw) {
+  if (checked) return validateAlertValue(m.kind, raw).ok ? { type: 'save', on: true, raw } : { type: 'pending' }
+  if (!m.on) return { type: 'cancel' }
+  return { type: 'save', on: false, raw }
+}
+
+/** Pure: what leaving the field (blur, or Enter which blurs) does. Pending: save once the value is valid,
+ *  else show why inline (an empty field just waits). On: save a changed value. */
+function alertFieldAction(m, pending, draft) {
+  if (pending) {
+    const raw = draft ?? m.prefill
+    const v = validateAlertValue(m.kind, raw)
+    if (v.ok) return { type: 'save', on: true, raw }
+    return String(raw ?? '').trim() ? { type: 'invalid', message: v.error } : { type: 'none' }
+  }
+  if (m.on && draft !== null && draft !== m.prefill) return { type: 'save', on: true, raw: draft }
+  return { type: 'none' }
+}
+
+/** Pure: a plan window's alert label (5h / weekly / monthly / daily, plus the model for per-model caps). */
+function alertWindowLabel(w, slug) {
+  const low = String(w?.label || '').toLowerCase()
+  const base = /session|5h|5-hour|hour/.test(low) ? '5h' : /week/.test(low) ? 'weekly'
+    : /month/.test(low) ? 'monthly' : /day|daily/.test(low) ? 'daily' : null
+  if (!base) return null
+  const scope = w?.scope === 'top_tier' ? 'model' : windowScope(w, slug)
+  if (scope === 'account' || scope === 'all') return base
+  const model = low.replace(/\b(current|weekly|week|monthly|month|daily|day|limits?|usage|models?|all)\b|[()]/g, ' ')
+    .replace(/\s+/g, ' ').trim()
+  return model ? `${base} ${model}` : base
+}
+
+/** Pure: windows -> contract shape, one per label (the higher reading wins when two map together). */
+function alertWindows(windows, slug, accountKey, fetchedAt) {
+  const byLabel = new Map()
+  for (const raw of windows || []) {
+    const w = fixWindow(raw, accountKey)
+    const label = alertWindowLabel(w, slug)
+    const used = Number(w.used_percent)
+    if (!label || !Number.isFinite(used)) continue
+    const prev = byLabel.get(label)
+    if (prev && prev.used_pct >= used) continue
+    byLabel.set(label, { label, used_pct: used, reset_at: w.resets_at || null, fetched_at: w.fetched_at || fetchedAt || null })
+  }
+  return [...byLabel.values()]
+}
+
+/**
+ * Pure: the POST /alerts/evaluate rows, built from what the status bar already joined. Only keys whose
+ * alert is on are sent (the backend ignores the rest anyway). `fetchedAt` = when model.options answered.
+ */
+function alertRows({ views = {}, status = null, options = null, alerts = null, fetchedAt = null } = {}) {
+  if (!anyAlertOn(alerts)) return []
+  const on = new Set(Object.entries(alerts.alerts).filter(([, a]) => a && a.on === true).map(([k]) => k))
+  const rows = []
+  for (const sec of POOL_SECTIONS) {
+    for (const acc of views[sec]?.accounts || []) {
+      if (!on.has(acc.key) || acc.duplicate || acc.api_key) continue
+      const windows = alertWindows(acc.windows, SLUG[sec], acc.key, acc.fetched_at || fetchedAt)
+      if (windows.length) rows.push({ key: acc.key, kind: 'window', name: acc.name, windows })
+    }
+  }
+  const n = status?.nous
+  if (on.has('nous') && n && n.ok) {
+    const nw = nousWindows(options, n)
+    if (nw.windows.length) {
+      const fromPlan = !!providerRow(options, 'nous')?.plan_usage?.gauges?.length
+      const windows = alertWindows(nw.windows, 'nous', 'nous', fromPlan ? fetchedAt : (n.fetched_at || fetchedAt))
+      if (windows.length) rows.push({ key: 'nous', kind: 'window', name: 'Nous Portal', windows })
+    } else if (typeof n.total_usd === 'number' && Number.isFinite(n.total_usd)) {
+      rows.push({ key: 'nous', kind: 'credit', name: 'Nous Portal', balance_usd: n.total_usd, fetched_at: n.fetched_at || fetchedAt || null })
+    }
+  }
+  for (const k of status?.api?.keys || []) {
+    if (!k || !k.ok || !on.has(k.env) || typeof k.month_to_date_usd !== 'number' || !Number.isFinite(k.month_to_date_usd)) continue
+    rows.push({ key: k.env, kind: 'budget', name: k.name || k.env, spend_usd: k.month_to_date_usd,
+      period_start: k.period_start || null, fetched_at: k.fetched_at || fetchedAt || null })
+  }
+  return rows.slice(0, MAX_ALERT_ROWS)
+}
+
+/** Fire-and-forget POST /alerts/evaluate; only when an alert is on and there is something to read.
+ *  Never throws and never rejects (the chips must not break). Returns the request promise or null. */
+function evaluateAlerts(rest, alerts, rows) {
+  if (typeof rest !== 'function' || !anyAlertOn(alerts) || !Array.isArray(rows) || !rows.length) return null
+  try {
+    return Promise.resolve(rest('/alerts/evaluate', { method: 'POST', body: { rows: rows.slice(0, MAX_ALERT_ROWS) } })).catch(() => null)
+  } catch { return null }
+}
+
+/** Save one card's alert at once (not via the Save bar). -> {ok:true, resp} or {ok:false, error, message}.
+ *  Turning off keeps the last good value (the typed one when valid, else the stored one). The Nous card
+ *  also sends the kind it shows (window % or credit $), so the backend stores and compares the right one. */
+async function saveAlert(rest, { key, kind, on, raw, fallback = null }) {
+  const v = validateAlertValue(kind, raw)
+  if (on && !v.ok) return { ok: false, error: 'invalid', message: v.error }
+  const value = v.ok ? v.value : fallback
+  const body = { key, on: !!on, value }
+  if (key === 'nous' && (kind === 'window' || kind === 'credit')) body.kind = kind
+  try {
+    const res = await rest('/alerts', { method: 'POST', body })
+    if (!res || typeof res !== 'object') return { ok: false, error: 'invalid', message: 'No answer from the Plan Usage backend' }
+    if (res.ok === false) return { ok: false, error: res.error || 'error', message: res.message || res.error || 'Could not save the alert' }
+    return { ok: true, resp: res }
+  } catch (e) {
+    return { ok: false, error: 'error', message: `Could not save the alert: ${e?.message || e}` }
+  }
+}
+
+/** Re-arm one card now (POST /alerts/rearm): forget what was sent so every level can alert again.
+ *  -> {ok:true, resp} or {ok:false, error, message}. */
+async function rearmAlert(rest, key) {
+  try {
+    const res = await rest('/alerts/rearm', { method: 'POST', body: { key } })
+    if (!res || typeof res !== 'object') return { ok: false, error: 'invalid', message: 'No answer from the Plan Usage backend' }
+    if (res.ok === false) return { ok: false, error: res.error || 'error', message: res.message || res.error || 'Could not re-arm the alert' }
+    return { ok: true, resp: res }
+  } catch (e) {
+    return { ok: false, error: 'error', message: `Could not re-arm the alert: ${e?.message || e}` }
+  }
+}
+
+const REARM_TIP = 'Re-arm now: forget the alerts already sent in this window, so they can fire again. If usage is still past a level, the next reading alerts again.'
+
+/** The alerts config (shared cache with the Settings page); an older backend without /alerts just errors once. */
+function useAlertsQuery(profile, extra = {}) {
+  return useQuery({ queryKey: scoped(ALERTS_KEY, profile), queryFn: () => _rest('/alerts'), retry: false, refetchOnWindowFocus: false, ...extra })
+}
+
+/** After each successful status poll (and when model.options first answers), hand the shown rows to
+ *  POST /alerts/evaluate, only when an alert is on. Fire-and-forget: never touches the chips. */
+function usePushAlertEvaluate(profile, views, data, options, statusUpdatedAt, usageUpdatedAt) {
+  const { data: alerts, error } = useAlertsQuery(profile, { staleTime: 60_000, enabled: !!data })
+  const hasOptions = !!options
+  useEffect(() => {
+    if (!data || !statusUpdatedAt || error || !anyAlertOn(alerts)) return
+    try {
+      const fetchedAt = usageUpdatedAt ? msToIso(usageUpdatedAt) : null
+      evaluateAlerts(_rest, alerts, alertRows({ views, status: data, options, alerts, fetchedAt }))
+    } catch { /* alerts must never break the chips */ }
+  }, [statusUpdatedAt, hasOptions, alerts])  // views is derived from data + options
+}
+
 let _usageRetries = 0
 
 function StatusGroup() {
   const profile = useProfile()
-  const { data, error } = useQuery({ queryKey: scoped(STATUS_KEY, profile), queryFn: () => _rest('/status'), refetchInterval: pollMs, staleTime: 20_000 })
+  const { data, error, dataUpdatedAt: statusUpdatedAt } = useQuery({ queryKey: scoped(STATUS_KEY, profile), queryFn: () => _rest('/status'), refetchInterval: pollMs, staleTime: 20_000 })
   const wantsUsage = !!(data && (data.claude || data.codex || data.claude_code || data.nous))
   const pollSeconds = Math.max(60, Number(data?.poll_seconds) || 120)
   const [waiting, setWaiting] = useState(false)
@@ -560,6 +798,7 @@ function StatusGroup() {
     setWaiting(nowWaiting)
   }, [nowWaiting, dataUpdatedAt])
   useFallbackWarnings(views, !!data && isFetched, data, options)
+  usePushAlertEvaluate(profile, views, data, options, statusUpdatedAt, dataUpdatedAt)
   if (error && !data) {
     return jsx(Chip, { tone: 'muted', text: 'Plan usage off', tip: tipLines(['Plan Usage backend not reachable',
       'Enable it with: hermes plugins enable plan-usage, then restart Hermes']) })
@@ -684,6 +923,20 @@ const CSS = `
 .pu-savebar-text{display:grid;gap:2px;margin-right:auto;min-width:0;font-size:13px}
 .pu-savebar-text span{font-size:12.5px;color:var(--ui-text-secondary)}
 .pu-savebar-dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--pu-warn);box-shadow:0 0 var(--pu-blur-sm) var(--pu-warn)}
+
+.pu-alert{display:grid;gap:4px;margin-top:4px}
+.pu-alert-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;font-size:12.5px;color:var(--ui-text-secondary)}
+.pu-alert-hint{font-size:11.5px;color:var(--ui-text-tertiary)}
+.pu-alert-body{display:grid;grid-template-rows:0fr;opacity:0;transform:translateY(-4px);visibility:hidden;
+  transition:grid-template-rows .22s ease,opacity .18s ease,transform .22s ease,visibility 0s linear .22s}
+.pu-alert-open{grid-template-rows:1fr;opacity:1;transform:none;visibility:visible;transition:grid-template-rows .22s ease,opacity .18s ease,transform .22s ease,visibility 0s}
+.pu-alert-inner{display:grid;gap:4px;min-height:0;overflow:hidden;padding:3px}
+.pu-alert-field{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.pu-alert-unit{font-size:12.5px;color:var(--ui-text-tertiary);font-variant-numeric:tabular-nums}
+.pu-alert-status{font-size:11.5px;font-weight:600;color:color-mix(in srgb,var(--ui-accent) 70%,var(--ui-text-secondary))}
+.pu-alert-statusrow{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px}
+.pu-alert-rearm{height:22px;gap:4px;padding:0 6px;font-size:11.5px;color:var(--ui-text-tertiary)}
+.pu-alert-warn{color:var(--pu-warn)}
 
 @container pu (max-width:719px){
   .pu-hero{padding:18px 16px 12px}
@@ -1083,7 +1336,7 @@ const SECTION_HELP = {
 const CAPTION = 'text-[0.6875rem] text-(--ui-text-quaternary)'
 
 /** One account/key line: switch, name field, and a quiet caption underneath. */
-function ItemRow({ on, onToggle, value, placeholder, onName, caption, extra }) {
+function ItemRow({ on, onToggle, value, placeholder, onName, caption, extra, alert }) {
   return jsxs('div', {
     className: cn('flex items-start gap-3', !on && 'opacity-60'),
     children: [
@@ -1094,12 +1347,105 @@ function ItemRow({ on, onToggle, value, placeholder, onName, caption, extra }) {
         className: 'grid min-w-0 flex-1 gap-1',
         children: [
           jsx(Input, { className: 'pu-input', value, placeholder, maxLength: 40, onChange: e => onName(e.target.value), 'aria-label': `Display name for ${placeholder}` }),
-          jsx('div', { className: cn('truncate', CAPTION), children: caption })
+          jsx('div', { className: cn('truncate', CAPTION), children: caption }),
+          alert || null
         ]
       }),
       extra ? jsx('div', { className: 'pt-1.5', children: extra }) : null
     ]
   })
+}
+
+/** One card's "Push alerts" switch; on -> the threshold field slides open with its hint and status line.
+ *  Off keeps the last value (prefilled next time). Every change is saved at once with POST /alerts.
+ *  Switching on with no valid value (a budget has no default) opens and focuses the field without saving
+ *  ('pending'); the alert is saved on blur/Enter once the value is valid, and switching off cancels. */
+function AlertControl({ alertKey, kind, name, resp, onSaved }) {
+  const [draft, setDraft] = useState(null)  // null = show the stored value / default
+  const [busy, setBusy] = useState(false)
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState(null)
+  const inputId = `plan-usage-alert-${String(alertKey).replace(/[^A-Za-z0-9_-]/g, '_')}`
+  useEffect(() => {
+    if (!pending) return undefined
+    const timer = setTimeout(() => { try { document.getElementById(inputId)?.focus?.() } catch { /* focus is a nicety */ } }, 0)
+    return () => clearTimeout(timer)
+  }, [pending])
+  const m = alertModel(resp, alertKey, kind, { pending, error })
+  if (m.hidden) return null
+  const f = m.field
+  const raw = draft ?? m.prefill
+
+  async function commit(on, value) {
+    setBusy(true)
+    const r = await saveAlert(_rest, { key: alertKey, kind, on, raw: value, fallback: m.stored })
+    setBusy(false)
+    if (!r.ok) {
+      if (m.pending && r.error === 'invalid') { setError(r.message); return }  // keep the field open
+      host.notify({ kind: r.error === 'no_phone' ? 'warning' : 'error', title: `Push alerts: ${name}`, message: r.message })
+      setDraft(null)
+      setPending(false)
+      setError(null)
+      return
+    }
+    setDraft(null)
+    setPending(false)
+    setError(null)
+    onSaved(r.resp)
+  }
+
+  function onSwitch(checked) {
+    const a = alertSwitchAction(m, checked, raw)
+    if (a.type === 'pending') { setError(null); setPending(true) }
+    else if (a.type === 'cancel') { setPending(false); setError(null); setDraft(null) }
+    else commit(a.on, a.raw)
+  }
+
+  function onLeave() {
+    const a = alertFieldAction(m, m.pending, draft)
+    if (a.type === 'save') commit(true, a.raw)
+    else if (a.type === 'invalid') setError(a.message)
+  }
+
+  async function onRearm() {
+    setBusy(true)
+    const r = await rearmAlert(_rest, alertKey)
+    setBusy(false)
+    if (!r.ok) { host.notify({ kind: 'error', title: `Push alerts: ${name}`, message: r.message }); return }
+    onSaved(r.resp)
+  }
+
+  const statusRow = m.status
+    ? jsxs('div', { className: 'pu-alert-statusrow', children: [
+        jsx('span', { className: cn('pu-alert-status', m.warn && 'pu-alert-warn'), role: 'status', children: m.status }),
+        m.canRearm ? jsx(Tip, { label: REARM_TIP,
+          children: jsx(Button, { size: 'sm', variant: 'ghost', className: 'pu-alert-rearm', disabled: busy, 'aria-label': `Re-arm push alerts for ${name}`,
+            onClick: onRearm, children: [jsx(Codicon, { name: 'refresh' }), 'Re-arm'] }) }) : null,
+      ] })
+    : null
+
+  return jsxs('div', { className: 'pu-alert', children: [
+    jsxs('div', { className: 'pu-alert-head', children: [
+      jsx(Switch, { size: 'xs', checked: m.checked, disabled: m.disabled || busy, 'aria-label': `Push alerts for ${name}`,
+        onCheckedChange: v => onSwitch(!!v) }),
+      jsx('span', { children: 'Push alerts' }),
+      m.pairHint && !m.on ? jsx('span', { className: 'pu-alert-hint', children: m.pairHint }) : null,
+    ] }),
+    jsx('div', { className: cn('pu-alert-body', m.showField && 'pu-alert-open'), 'aria-hidden': m.showField ? undefined : 'true',
+      children: jsxs('div', { className: 'pu-alert-inner', children: [
+        jsxs('label', { className: 'pu-alert-field', children: [
+          jsx('span', { className: 'pu-alert-unit', children: f.label }),
+          jsx(Input, { id: inputId, className: 'pu-numbox', type: 'number', min: f.min, max: f.max, step: f.step, value: raw, disabled: busy,
+            'aria-label': `${f.label}${f.unit} for ${name}`,
+            onChange: e => { setDraft(e.target.value); if (error) setError(null) },
+            onKeyDown: e => { if (e.key === 'Enter') e.currentTarget?.blur?.() },
+            onBlur: onLeave }),
+          f.unit ? jsx('span', { className: 'pu-alert-unit', children: f.unit }) : null,
+        ] }),
+        jsx('div', { className: 'pu-alert-hint', children: f.hint }),
+        statusRow,
+      ] }) }),
+  ] })
 }
 
 function Tile({ title, desc, action, children }) {
@@ -1139,6 +1485,16 @@ function SettingsPage() {
   const [busyDefault, setBusyDefault] = useState(null)
   const profile = useProfile()
   const { data, error } = useQuery({ queryKey: scoped(CONFIG_KEY, profile), queryFn: () => _rest('/config'), staleTime: 0, refetchOnWindowFocus: false })
+  // Push alerts: saved per card at once (own route, own file), never through the Save bar below.
+  const alertsKey = scoped(ALERTS_KEY, profile)
+  const alertsQ = useAlertsQuery(profile, { staleTime: 0 })
+  const alertsResp = alertsQ.error ? null : alertsQ.data
+  // The chips' own cache entries (no fetch from here): does Nous report usage windows or credits?
+  const { data: chipStatus } = useQuery({ queryKey: scoped(STATUS_KEY, profile), queryFn: () => _rest('/status'), enabled: false })
+  const { data: chipOpts } = useQuery({ queryKey: scoped(USAGE_KEY, profile), queryFn: () => host.request('model.options', {}), enabled: false })
+  const alertSaved = resp => { try { queryClient.setQueryData(alertsKey, resp) } catch { queryClient.invalidateQueries({ queryKey: ALERTS_KEY }) } }
+  const alertEl = (key, kind, name) => alertModel(alertsResp, key, kind).hidden ? null
+    : jsx(AlertControl, { key: `alert-${key}`, alertKey: key, kind, name, resp: alertsResp, onSaved: alertSaved })
 
   // Seed the draft once, so a refetch (after a star click) never wipes unsaved edits.
   useEffect(() => { if (data?.config && !draft) setDraft(JSON.parse(JSON.stringify(data.config))) }, [data, draft])
@@ -1201,6 +1557,7 @@ function SettingsPage() {
       caption: [acc.login ? 'Claude Code login (the provider\'s claude_config_dir)' : acc.pool_label ? `Hermes account: ${acc.pool_label}` : 'Hermes account',
         acc.api_key ? 'API key, no plan windows (no chip; still in the fallback order)' : null,
         acc.dead ? 'signed out' : null].filter(Boolean).join(' · '),
+      alert: acc.api_key ? null : alertEl(acc.key, alertKindFor(acc.key), draft.names[acc.key] || acc.name),
       extra: acc.login ? null : acc.is_default
         ? jsx(Tip, { label: 'Hermes uses this account first and falls back to the next one only when it runs out',
             children: jsxs('span', { className: 'inline-flex items-center gap-1 rounded-full border border-(--ui-stroke-secondary) px-2 py-0.5 text-[0.6875rem] text-(--ui-text-secondary)',
@@ -1218,7 +1575,8 @@ function SettingsPage() {
       value: draft.key_names[slot.env] ?? '', placeholder: slot.name || 'Display name',
       onName: v => setName('key_names', slot.env, v),
       caption: [slot.env, slot.provider === 'openai' ? 'OpenAI' : 'Anthropic',
-        slot.present ? 'set' : 'not set — add it on the Agent settings sub-page'].join(' · ')
+        slot.present ? 'set' : 'not set — add it on the Agent settings sub-page'].join(' · '),
+      alert: alertEl(slot.env, 'budget', draft.key_names[slot.env] || slot.name || slot.env)
     }))
   }
 
@@ -1251,7 +1609,7 @@ function SettingsPage() {
       jsx('h2', { className: 'pu-h2', children: 'Status bar' }),
       jsx('p', { className: 'pu-intro', children: 'Choose what shows in the status bar. These settings are shared by every Hermes profile; no secrets are stored here.' }),
       jsxs('div', { className: 'pu-tiles', children: [
-        section('nous'),
+        section('nous', alertEl('nous', nousAlertKind(chipStatus, chipOpts, alertsResp), 'Nous Portal')),
         section('codex', accountRows('codex')),
         section('claude', accountRows('claude')),
         section('claude_code', accountRows('claude_code')),
@@ -1277,6 +1635,9 @@ export const _test = {
   warnMark, alreadyWarned, fallbackWarnings, joinUsage, currentProfile, scoped, openSettings, shortLabel, nousWindows,
   nousChipModel, fixWindow, poolOrder, sectionView, windowScope, isLimited, fmtPct, fmtWhen, msToIso, anyLoading, pollMs,
   rowsWaiting,
+  ALERTS_KEY, ALERT_FIELD, PAIR_HINT, anyAlertOn, alertKindFor, nousAlertKind, validateAlertValue, alertModel, alertWindowLabel,
+  alertSwitchAction, alertFieldAction,
+  alertWindows, alertRows, evaluateAlerts, saveAlert, rearmAlert, REARM_TIP,
   CSS, STYLE_ID, injectStyles, USAGE_TRENDS_KEY, USAGE_COPY, USAGE_NOTES, CAVEAT, NO_LIVE, LIVE_OFF, ACCOUNTS_LABEL, ORG_LABEL,
   fmtTok, fmtCount, usd, sumRows, viewRows, dailyTotals, breakdown, chipOptions, defaultPick, costView, usageState,
   chartModel, dayLabels, dayTip, tipAlign, liveGroups

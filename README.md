@@ -22,6 +22,10 @@ calls and the API-price estimate per day, by **Profile** (everything one profile
 provider) or by **Provider** (one provider across every profile, next to its live plan gauges and
 spend). See [Usage trends](#usage-trends).
 
+Away from the desktop, **`/plan-usage`** prints the same figures as text in any Hermes chat (no model
+call), and optional **push alerts** reach the Hermes Mobile app when an account passes a level you
+choose. See [Push alerts](#push-alerts).
+
 ## Install
 
 Once the plugin is listed in the Hermes plugin catalog:
@@ -37,7 +41,8 @@ hermes plugins install ziadelboshy/hermes-plan-usage
 ```
 
 Then enable it (`hermes plugins enable plan-usage`) and restart Hermes so the gateway loads the
-backend. Requires Hermes 0.23.0 or newer and the Hermes desktop app.
+backend. Requires Hermes 1.0.7 or newer and the Hermes desktop app. Push alerts also need the
+Hermes Mobile app paired through the `hermes-mobile-app-connector` plugin.
 
 ## Settings
 
@@ -110,7 +115,61 @@ on its first day, and chats started before the window are not included. The cost
 stored API-price estimate; usage covered by a subscription shows as "included in plan" and usage
 Hermes could not price shows as "not priced". Up to 12 profiles are read, within about 4 seconds;
 small models are grouped as "other" when there are very many. Needs Hermes 0.23.3 or newer for this
-section (the chips work from 0.23.0).
+section.
+
+## Push alerts
+
+Each account row on the Settings page (Claude, ChatGPT / Codex and Claude Code accounts, the Nous
+tile and each Admin key) has a **Push alerts** switch. Switch it on and a field appears; switch it off
+and the field hides but keeps its value. Changes save at once. An Admin key has no default budget:
+switching it on first opens the field, and the alert turns on when you enter a budget (Enter or
+leaving the field); switching off before that cancels.
+
+| Row | Field | Alerts |
+|---|---|---|
+| Plan windows (5-hour, weekly, monthly, daily, per-model caps) | alert at % (1–98, default 80) | once at your % and once at 99% per window; re-armed when the window resets. Jumping past both sends one alert |
+| Nous credits (credit plans) | alert at $ (default 5) | once at or below your amount and once at $0; re-armed after a recharge |
+| Admin-key API spend | monthly budget $ | once at 90% and once at 100% of the budget; re-armed the next UTC month |
+
+The switch refuses to turn on until a phone is paired. Switching on while already past a level sends
+one alert at the next reading ("already at 85%"). A row shows its state: Armed, Sent 80% at 2:02 PM
+(re-arms 6:00 PM), No phone paired, or Phone not reachable. After an alert has gone out, a small
+**Re-arm** button next to the status forgets what was sent in the current window, so the levels can
+fire again. If usage is still past a level, the next reading alerts again. To use a new level in the
+same window, change the value and press Re-arm. From the phone (or any Hermes chat),
+`/plan-usage rearm <account name>` does the same (any case; the start of the name is enough when it is
+unique), and `/plan-usage rearm all` re-arms every alert that is on.
+
+`/plan-usage` answers with one block per account (✴️ Claude and Claude Code, ⚫ ChatGPT, 🟣 Nous,
+💳 API spend), one line per window with a dot in the status-bar colours (🟢 under 80%, 🟡 80–89%,
+🔴 90%+) and its reset time, then a 🔔 line per alert. Times are 12-hour local times, with the day
+when it is not today:
+
+```text
+✴️ Work
+🟢 5h 26% · resets 9:40 PM
+🟢 Weekly 12% · resets Thu 6:00 PM
+
+🔔 Work at 80%: Armed
+```
+
+There is no timer, scheduled job or polling loop. Readings are checked only when something already
+happens:
+
+- after each Hermes reply in the gateway (not cron runs or subagents), at most once a minute, in a
+  background thread: Plan Usage asks Hermes for fresh usage, only for single-account providers with an
+  alert on, at most once every 2 minutes per provider (plus the Nous and Admin-spend reads below,
+  under their usual limits, when those alerts are on);
+- when the desktop status bar polls, it sends the rows it already shows to `POST /alerts/evaluate`
+  (only when an alert is on). Pooled accounts (several accounts of one provider) are covered only by
+  this path.
+
+Sending happens only in the Hermes gateway process, through Hermes's own outbound sender to the `push`
+target, so the laptop must be on with the gateway running. Sent alerts also appear in the push chat's
+transcript. A send that fails or is skipped is not marked as sent, so it is retried at the next reading.
+A send still running after 2 minutes is not retried for 6 minutes (so a slow send is not repeated).
+If the alerts files cannot be read (for example cut short by a crash), Plan Usage skips the reading
+and logs a warning instead of starting over, so already-sent alerts are not sent again.
 
 ## Disclosure
 
@@ -137,6 +196,15 @@ section (the chips work from 0.23.0).
   usage-window plan Hermes may read your Portal account about once per poll (it caches it for 60 s),
   and it may probe a configured custom endpoint. The plugin never receives a subscription token.
   Polling is capped at 10 minutes because Hermes stops showing usage older than 15 minutes.
+- Push alerts only (when at least one alert is on and a phone is paired): after a Hermes reply,
+  `agent.account_usage.fetch_account_usage(provider)` for single-account providers with an alert on,
+  at most once every 2 minutes per provider (10 minutes after an unavailable reading). Hermes calls
+  the Anthropic or ChatGPT usage endpoint with its own credential and may refresh that credential
+  after a 401, as it does for `/usage`. The Nous and Admin-spend reads above may also run then.
+- Push alerts only: the alert text is sent with `gateway.outbound.send.send_message_tool` (target
+  `push`), from the gateway process only. This is an internal Hermes helper, not a formal plugin
+  API (`hermes plugins validate` warns about it); the gateway's runtime status
+  (`gateway.status.read_runtime_status`) tells whether a phone is paired.
 
 **What it reads**
 
@@ -164,6 +232,10 @@ section (the chips work from 0.23.0).
 - `<root HERMES_HOME>/plugin-data/plan-usage/settings.json`: section and account switches, display
   names, poll interval, the almost-out warning switch. One file shared by every profile (resolved
   with the public `hermes_constants.get_default_hermes_root`). No secrets.
+- `<root HERMES_HOME>/plugin-data/plan-usage/alerts.json`: the push-alert switch and value per
+  account key. `alerts-ledger.json`: the last readings (kept 7 days: account keys and names, window
+  labels, percentages, balances, spend and times) and which alerts were sent, per profile.
+  `alerts.lock`: a lock file so two Hermes processes never write them at once. No secrets.
 - Desktop plugin storage (`hermes.plugin.plan-usage.*`): the ids of warnings already shown.
 - Only when you click the star: the credential-pool order, through Hermes's
   `CredentialPool.move_entry` (Hermes writes the order to the auth store that owns the accounts).
@@ -175,8 +247,11 @@ section (the chips work from 0.23.0).
   database file itself is never modified. Usage trends are kept in memory only, not stored.
 
 **What it does not do**: no telemetry or usage reporting, no subprocesses or shell commands, no
-tools, hooks or per-turn cost, no self-updating. Fetches run in short-lived background threads that
-start only when the status bar polls; nothing runs between polls. Usage trends are read only while
+tools, no model calls, no self-updating, no timers or scheduled jobs. One hook (`post_llm_call`)
+returns at once and does nothing unless a push alert is on, a phone is paired and it runs in the
+gateway; its work runs in one background thread. The `/plan-usage` command only formats text.
+Other fetches run in short-lived background threads that start only when the status bar polls.
+Usage trends are read only while
 the Settings page is open, inside that request, with no timer or background thread. Key values and
 tokens are never sent to the desktop, logged or stored by the plugin. The usage route returns only
 profile names, status codes, days and per-model counts and costs: no paths, endpoint URLs, session
@@ -209,7 +284,13 @@ ids, titles or error text.
   so exactly 1% used shows as 100% and can trigger a warning. Plan Usage shows what Hermes reports.
   Upstream issue
   [NousResearch/hermes-agent#145660](https://github.com/NousResearch/hermes-agent/issues/145660)
-  (open; fix PRs #139916 and #145663 are open).
+  (open; fix PRs #139916 and #145663 are open). Push alerts ignore a single 100% reading unless
+  the previous reading was 50% or more, but an account that really sits at 1% still reads as
+  100% twice and can send one false 99% alert.
+- Push alerts see use outside Hermes (claude.ai, the Claude Code CLI) only at the next reading.
+  Admin-key spend lags a few hours. Pooled accounts alert only while the desktop status bar polls, and
+  desktop-triggered alerts send only for the profile the gateway was launched with.
+- Update every installed copy (one per profile) together: all profiles share one alerts ledger.
 - Hermes reports usage per account, not per credential, and labels each account with its pool
   label. Plan Usage matches the two by label in pool order, so several credentials of one ChatGPT
   account show as one chip, and two different accounts with the same label show in pool order.
@@ -228,8 +309,9 @@ ids, titles or error text.
 
 ```text
 plugin.yaml               manifest; config_schema declares the two optional secrets
-__init__.py               register(): a no-op, the plugin has no tools or hooks
-dashboard/plugin_api.py   backend routes under /api/plugins/plan-usage/* (status, config, default, usage)
+__init__.py               register(): the post_llm_call alert hook and the /plan-usage command
+dashboard/plugin_api.py   backend routes under /api/plugins/plan-usage/* (status, config, default, usage, alerts)
+dashboard/alerts.py       pure alert evaluator + ledger and file lock (imports nothing from Hermes)
 dashboard/manifest.json   backend manifest
 desktop/plugin.js         desktop half: status-bar chips, Settings → Plugins page with usage trends, palette commands
 tests/                    offline pytest suite; tests/js/ has node:test tests for the desktop half
@@ -240,7 +322,7 @@ are faked) and need only `pytest` (plus Node 20.6+ for the JS tests):
 
 ```bash
 python -m pytest -q
-node --import ./tests/js/register.mjs --test tests/js/warnings.test.mjs tests/js/profile.test.mjs tests/js/nous.test.mjs tests/js/chips.test.mjs tests/js/usage.test.mjs tests/js/styles.test.mjs   # Node 20.6+
+node --import ./tests/js/register.mjs --test tests/js/warnings.test.mjs tests/js/profile.test.mjs tests/js/nous.test.mjs tests/js/chips.test.mjs tests/js/usage.test.mjs tests/js/styles.test.mjs tests/js/alerts.test.mjs   # Node 20.6+
 ```
 
 They also pass with a Hermes checkout on `PYTHONPATH`; set `HERMES_CORE_PATH` to a Hermes checkout to

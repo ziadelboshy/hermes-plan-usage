@@ -8,9 +8,11 @@ Sections (each can be switched off on the plugin's Settings -> Plugins -> Plan U
   nous    - Nous Portal subscription + top-up credits, through Hermes's own credits view
   api     - month-to-date API spend from an Anthropic and/or OpenAI *Admin* key
 
-Usage windows (5-hour / weekly percentages) are NOT fetched here: the desktop half reads them from
-the gateway's ``model.options`` RPC, which serves Hermes core's own per-account usage cache. This
-backend never reads, holds or sends a subscription token.
+Usage windows (5-hour / weekly percentages) for the status bar are NOT fetched here: the desktop half
+reads them from the gateway's ``model.options`` RPC, which serves Hermes core's own per-account usage
+cache. Push alerts (0.6.0, see the "push alerts" section) only ask core for usage after a turn or on
+``/plan-usage``, with core's public ``fetch_account_usage``, and only when an alert is switched on.
+This backend never reads, holds or sends a subscription token.
 
 Credentials: the two Admin keys are declared ``config_schema`` secrets (``ANTHROPIC_ADMIN_KEY`` /
 ``OPENAI_ADMIN_KEY``, set in Settings -> Plugins -> Plan Usage) and are read only with
@@ -20,7 +22,9 @@ never returned, logged or stored by this plugin.
 Writes: the plugin's own settings file under ``<root HERMES_HOME>/plugin-data/plan-usage/`` (one
 file shared by every profile, since the status bar is app-wide), and, only
 when the user clicks the star, the credential-pool order through Hermes's public
-``CredentialPool.move_entry`` (same effect as ``hermes auth priority``).
+``CredentialPool.move_entry`` (same effect as ``hermes auth priority``). Push alerts add
+``alerts.json`` and ``alerts-ledger.json`` beside the settings file, and send phone notifications
+through Hermes's outbound helper (target ``push``, gateway process only).
 
 Account keys: settings (names, switches) are keyed ``<provider>:<entry id>`` for accounts added with
 ``hermes auth add`` and ``<provider>:<source>`` (``claude_code``, ``hermes_pkce``, ``env:NAME``...) for
@@ -30,6 +34,7 @@ rows Hermes seeds itself, because in a named profile Hermes gives seeded rows a 
 from __future__ import annotations
 
 import contextvars
+import importlib.util
 import json
 import logging
 import math
@@ -38,6 +43,7 @@ import re
 import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -86,7 +92,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "warn_near_limit": False,  # pop up a warning when the default account passes 90% (off: chips show it)
 }
 
-PLUGIN_VERSION = "0.5.0"
+PLUGIN_VERSION = "0.6.0"
 NOUS_TTL_S = 300
 API_TTL_S = 1800
 FAIL_TTL_S = 120  # a failed fetch retries soon instead of pinning the error for a full TTL
@@ -1030,6 +1036,742 @@ def build_usage(force: bool = False) -> dict:
         _usage_lock.release()
 
 
+# ── push alerts (0.6.0): the gateway sends, every process records ─────────────
+#
+# The evaluator and the two alert files live in ``alerts.py`` beside this file (loaded by path, like
+# Hermes loads this one). Readings come from three places, all event-driven (no timer, no poll loop):
+#   * the desktop half POSTs the rows it already shows to /alerts/evaluate after each status poll;
+#   * the agent half's ``post_llm_call`` hook (``on_post_llm_call``) starts one background worker that
+#     asks core for fresh usage (``agent.account_usage.fetch_account_usage``, at most once per 120 s per
+#     provider) for single-account providers with an alert on, plus the Nous / Admin-spend fetchers
+#     above under their own TTLs;
+#   * ``/plan-usage`` runs the same worker before it answers.
+# Only the gateway process sends (``gateway.status.read_runtime_status()["pid"] == os.getpid()``):
+# plugin-host children and the classic CLI only record readings. Sends go through core's outbound
+# helper (``gateway.outbound.send.send_message_tool``, target ``push``) from a worker thread, never the
+# gateway's event-loop thread. Never reads a token or a core cache slot.
+
+ALERTS_HOOK_MIN_S = 60      # at most one hook worker run per minute (absorbs subagents, bursts)
+ALERTS_FETCH_MIN_S = 120    # at most one core usage fetch per provider per 2 minutes
+ALERTS_FETCH_BACKOFF_S = 600  # after an unavailable / failed fetch
+PUSH_PLATFORM = "push"
+PAIR_HINT = "Pair the Hermes Mobile app first (Hermes Mobile app connector), then switch this on."
+SKIP_PLATFORMS = ("cron", "subagent")  # delegated children and cron runs never trigger a fetch
+
+
+def _load_alerts_module():
+    path = Path(__file__).resolve().with_name("alerts.py")
+    spec = importlib.util.spec_from_file_location(f"plan_usage_alerts_{abs(hash(str(path))):x}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+alerts = _load_alerts_module()
+_hook_state: dict[str, float] = {"last": 0.0}
+_fetch_memo: dict[tuple, dict] = {}
+
+
+def _alerts_dir() -> Path:
+    """The root plugin-data dir that holds settings.json: alerts.json + alerts-ledger.json live beside it."""
+    return _config_path().parent
+
+
+def _profile_name() -> str:
+    try:
+        from hermes_constants import get_hermes_home, profile_name_for_home
+
+        return str(profile_name_for_home(get_hermes_home()) or "default")
+    except Exception:
+        return "default"
+
+
+def _send_helper_present() -> bool:
+    import sys
+
+    name = "gateway.outbound.send"
+    if name in sys.modules:
+        return True
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _record_live(status: Any, record: Any) -> bool:
+    """Is ``record`` (a ``gateway_state.json``) from a gateway that is running now? Core never deletes
+    the file, so a record left by a stopped or killed gateway must not count. Uses core's own check
+    (PID alive + start-time reuse guard); an older core without it: only this process's own record."""
+    if not isinstance(record, dict) or record.get("gateway_state") in ("stopped", "startup_failed"):
+        return False
+    check = getattr(status, "runtime_status_pid_is_live", None)
+    if callable(check):
+        try:
+            return bool(check(record))
+        except Exception:
+            return False
+    try:
+        return int(record.get("pid") or 0) == os.getpid()
+    except (TypeError, ValueError):
+        return False
+
+
+def push_state() -> dict:
+    """Is push supported, is a phone paired for this profile, and is this the gateway process?
+
+    Read from core's public ``gateway.status`` file (works in every process). A profile's own record
+    counts only while its gateway is live; otherwise the root gateway's ``<profile>:push`` entry is
+    used, and with no live record the gateway is not running. The connector keeps a platform
+    ``connected`` after an unpair until restart, so a failed send also flips the card."""
+    out = {"supported": True, "reason": None, "paired": False, "pair_hint": PAIR_HINT, "in_gateway": False}
+    try:
+        from gateway.status import read_runtime_status
+
+        gateway_status = importlib.import_module("gateway.status")
+    except Exception:
+        return {**out, "supported": False, "reason": "Push alerts need Hermes 1.0.7 or newer.", "pair_hint": None}
+    if not _send_helper_present():
+        return {**out, "supported": False, "reason": "Push alerts need Hermes 1.0.7 or newer.", "pair_hint": None}
+    profile = _profile_name()
+    shared_key = PUSH_PLATFORM if profile == "default" else f"{profile}:{PUSH_PLATFORM}"
+    record, platform_key = None, shared_key
+
+    def live(path=None):
+        try:
+            rec = read_runtime_status(path) if path is not None else read_runtime_status()
+        except Exception:
+            return None
+        return rec if _record_live(gateway_status, rec) else None
+
+    try:
+        from hermes_constants import get_default_hermes_root, get_hermes_home
+
+        home, root = Path(get_hermes_home()), Path(get_default_hermes_root())
+    except Exception:
+        record = live()
+    else:
+        if profile != "default" and home != root:  # a profile running its own gateway
+            record = live(home / "gateway_state.json")
+            platform_key = PUSH_PLATFORM
+        if not record:
+            record, platform_key = live(root / "gateway_state.json"), shared_key
+    if not isinstance(record, dict):
+        return {**out, "pair_hint": "The Hermes gateway is not running; push alerts are sent by the gateway."}
+    try:
+        out["in_gateway"] = int(record.get("pid") or 0) == os.getpid()
+    except (TypeError, ValueError):
+        out["in_gateway"] = False
+    platforms = record.get("platforms") if isinstance(record.get("platforms"), dict) else {}
+    state = platforms.get(platform_key)
+    out["paired"] = isinstance(state, dict) and state.get("state") == "connected"
+    if out["paired"]:
+        out["pair_hint"] = None
+    return out
+
+
+def send_push(text: str) -> tuple[bool, Optional[str]]:
+    """One push through core's outbound helper. (sent, failure state). A ``skipped`` result (cron
+    duplicate short-circuit) is not a send. Must run off the gateway's event-loop thread."""
+    try:
+        from gateway.outbound.send import send_message_tool
+    except Exception:
+        return False, "unreachable"
+    try:
+        raw = send_message_tool({"action": "send", "target": PUSH_PLATFORM, "message": text})
+    except Exception as exc:
+        logger.warning("plan-usage: push send failed (%s)", type(exc).__name__)
+        return False, "unreachable"
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        return False, "unreachable"
+    if data.get("success") is True and not data.get("skipped"):
+        return True, None
+    if data.get("skipped"):
+        return False, None
+    error = str(data.get("error") or "").lower()
+    if "home channel" in error or "not configured" in error or "no live adapter" in error:
+        return False, "no_phone"
+    return False, "unreachable"
+
+
+_FAIL_TEXT = {"no_phone": "Send failed: no phone paired", "unreachable": "Phone not reachable"}
+SEND_TIMEOUT_S = 120  # core's send has no timeout from a worker thread; the claim lasts CLAIM_TTL_S
+
+
+def _send_with_timeout(text: str, timeout: float) -> Optional[tuple[bool, Optional[str]]]:
+    """``send_push`` in its own daemon thread; None when it has not answered within ``timeout``
+    (the thread is left to finish on its own; its late result is ignored)."""
+    box: list = []
+
+    def work():
+        try:
+            box.append(send_push(text))
+        except Exception:  # send_push catches everything; belt and braces
+            box.append((False, "unreachable"))
+
+    ctx = contextvars.copy_context()
+    thread = threading.Thread(target=ctx.run, args=(work,), name="plan-usage-push", daemon=True)
+    thread.start()
+    thread.join(timeout)
+    return box[0] if box else None
+
+
+def run_alerts(rows: list, state: Optional[dict] = None) -> list[dict]:
+    """Evaluate rows under the ledger lock; in the gateway with a paired phone, send what is due.
+    Each message is re-claimed under the lock right before its send (a claim can lapse while an
+    earlier send is slow) and sent with a timeout. A send that times out keeps its claim (neither
+    sent nor released), so nothing re-sends it until the claim expires.
+    Returns the messages that were attempted (for tests and logs)."""
+    state = state or push_state()
+    directory = _alerts_dir()
+    cfg = alerts.load_alerts(directory)
+    profile = _profile_name()
+    can_send = bool(state.get("supported") and state.get("in_gateway") and state.get("paired"))
+    owner = uuid.uuid4().hex
+
+    def step(data: dict):
+        messages, ledger = alerts.evaluate(rows, cfg, data, profile=profile, now=time.time(), claim=can_send,
+                                           owner=owner)
+        data.clear()
+        data.update(ledger)
+        return messages
+
+    try:
+        messages = alerts.update_file(directory, alerts.LEDGER_FILE, step)
+    except alerts.LockTimeout:
+        logger.debug("plan-usage: alerts ledger busy; the next reading retries")
+        return []
+    except OSError as exc:  # unreadable ledger: never start over from {} (that would re-send everything)
+        logger.warning("plan-usage: alerts ledger unreadable (%s); skipping this reading", exc)
+        return []
+    for msg in messages:
+        msg["sent"] = False
+
+        def again(data: dict, msg=msg):
+            mine, ledger = alerts.reclaim(data, msg, now=time.time())
+            data.clear()
+            data.update(ledger)
+            return mine
+
+        try:
+            mine = alerts.update_file(directory, alerts.LEDGER_FILE, again)
+        except (alerts.LockTimeout, OSError) as exc:
+            logger.warning("plan-usage: could not re-claim a push (%s); the next reading retries", exc)
+            continue  # our claim stays until it expires
+        if not mine:
+            msg["sent"] = None  # another sender took it, or it was already sent
+            continue
+        result = _send_with_timeout(msg["text"], SEND_TIMEOUT_S)
+        if result is None:
+            logger.warning("plan-usage: push send still running after %ss; keeping its claim", SEND_TIMEOUT_S)
+            msg["sent"] = None
+            continue
+        ok, fail = result
+
+        def done(data: dict, msg=msg, ok=ok, fail=fail):
+            ledger = alerts.commit(data, msg, ok=ok, now=time.time(), state=fail, text=_FAIL_TEXT.get(fail or ""))
+            data.clear()
+            data.update(ledger)
+
+        try:
+            alerts.update_file(directory, alerts.LEDGER_FILE, done)
+        except (alerts.LockTimeout, OSError) as exc:  # the claim expires after CLAIM_TTL_S; the level re-arms
+            logger.warning("plan-usage: could not record a push result (%s); the claim will expire", exc)
+        msg["sent"] = ok
+    return messages
+
+
+def _iso(dt: Any) -> Optional[str]:
+    if isinstance(dt, datetime):
+        return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).isoformat()
+    return None
+
+
+_CLAUDE_CODE_ACCOUNT_RE = re.compile(r"^current (session|week)$", re.I)
+
+
+def _window_scope(provider: str, window: Any) -> str:
+    """Whole account or one model family, as the desktop decides it: the Claude Code provider builds
+    every window without a scope, so only its session and all-model week cap the account."""
+    label = str(getattr(window, "label", "") or "").strip()
+    if provider == CLAUDE_CODE:
+        return "account" if _CLAUDE_CODE_ACCOUNT_RE.match(label) else "model"
+    scope = str(getattr(window, "scope", "") or "account")
+    return scope if scope in ("account", "model") else "account"
+
+
+def _usage_row(provider: str, key: str, name: str) -> Optional[dict]:
+    """Fresh windows for a single-account provider from core's public fetch, throttled per profile and
+    provider. Reads only the returned snapshot (labels, percentages, reset and fetch times)."""
+    memo_key = (_profile_name(), provider)
+    now = time.time()
+    with _lock:
+        memo = _fetch_memo.get(memo_key)
+    if memo and now - memo["at"] < memo["ttl"]:
+        return memo["row"] if memo["row"] and memo["row"]["key"] == key else None
+    with _lock:  # claim the slot first so a parallel worker does not fetch too
+        _fetch_memo[memo_key] = {"at": now, "ttl": ALERTS_FETCH_MIN_S, "row": memo["row"] if memo else None}
+    row, ttl = None, ALERTS_FETCH_BACKOFF_S
+    try:
+        from agent.account_usage import fetch_account_usage
+
+        snap = fetch_account_usage(provider)
+    except Exception:
+        logger.debug("plan-usage: usage fetch for %s failed", provider, exc_info=True)
+        snap = None
+    if snap is not None and not getattr(snap, "unavailable_reason", None):
+        fetched = _iso(getattr(snap, "fetched_at", None)) or datetime.now(timezone.utc).isoformat()
+        windows = [{"label": str(getattr(w, "label", "") or ""), "used_pct": getattr(w, "used_percent", None),
+                    "reset_at": _iso(getattr(w, "reset_at", None)), "fetched_at": fetched,
+                    "scope": _window_scope(provider, w)}
+                   for w in (getattr(snap, "windows", ()) or ())]
+        if windows:
+            row, ttl = {"key": key, "kind": "window", "name": name, "windows": windows}, ALERTS_FETCH_MIN_S
+    with _lock:
+        _fetch_memo[memo_key] = {"at": now, "ttl": ttl, "row": row}
+    return row
+
+
+def _nous_now() -> dict:
+    """The Nous credits view, from this module's cache when fresh, else fetched once (core request)."""
+    now = time.time()
+    with _lock:
+        cached = dict(_nous_cache)
+    if cached and now - cached.get("_at", 0) <= (NOUS_TTL_S if cached.get("ok") or cached.get("signed_out") else FAIL_TTL_S):
+        return cached
+    try:
+        result = _fetch_nous()
+    except Exception as exc:
+        result = {"ok": False, "error": f"Nous credits unavailable ({type(exc).__name__})"}
+    with _lock:
+        _nous_cache.clear()
+        _nous_cache.update(result, _at=time.time())
+        return dict(_nous_cache)
+
+
+def _api_now(env: str, provider: str) -> dict:
+    now = time.time()
+    with _lock:
+        cached = dict(_api_cache.get(env, {}))
+    if cached and now - cached.get("_at", 0) <= (API_TTL_S if cached.get("ok") else FAIL_TTL_S):
+        return cached
+    result = {**_fetch_api_spend(provider, _secret(env)), "_at": time.time()}
+    with _lock:
+        _api_cache[env] = result
+    return dict(result)
+
+
+def nous_row(data: dict, at: Optional[float] = None) -> Optional[dict]:
+    if not data.get("ok"):
+        return None
+    fetched = datetime.fromtimestamp(at or data.get("_at") or time.time(), timezone.utc).isoformat()
+    if data.get("usage_window") and data.get("windows"):
+        return {"key": alerts.NOUS_KEY, "kind": "window", "name": "Nous Portal",
+                "windows": [{"label": w.get("label"), "used_pct": w.get("used_percent"), "reset_at": None,
+                             "fetched_at": fetched, "scope": w.get("scope") or "all"} for w in data["windows"]]}
+    if data.get("total_usd") is not None:
+        return {"key": alerts.NOUS_KEY, "kind": "credit", "name": "Nous Portal",
+                "balance_usd": data["total_usd"], "fetched_at": fetched}
+    return None
+
+
+def collect_rows(cfg_alerts: dict, *, all_accounts: bool = False) -> list[dict]:
+    """Readings the backend can get by itself. Plan windows only for providers with exactly one live
+    plan account (``fetch_account_usage`` reads the current login and returns no account label);
+    pooled accounts are covered by the desktop's rows. ``all_accounts`` (the /plan-usage command)
+    also reads providers whose accounts have no alert on."""
+    cfg = load_config()
+    disabled = set(cfg["disabled"])
+    rows: list[dict] = []
+    for section, provider in POOL_PROVIDERS.items():
+        if not cfg["sections"][section]:
+            continue
+        wanted = [k for k, e in cfg_alerts.items() if e.get("on") and k.startswith(provider + ":")]
+        if not wanted and not all_accounts:
+            continue
+        data = pool_accounts(provider, cfg["names"], disabled)
+        live = [r for r in data.get("accounts", []) if not r["dead"] and not r["api_key"]]
+        if len(live) != 1 or (not all_accounts and live[0]["key"] not in wanted) or not live[0]["enabled"]:
+            continue
+        row = _usage_row(provider, live[0]["key"], live[0]["name"])
+        if row:
+            rows.append(row)
+    nous = cfg_alerts.get(alerts.NOUS_KEY) or {}
+    if cfg["sections"]["nous"] and (nous.get("on") or all_accounts):
+        row = nous_row(_nous_now())
+        if row:
+            rows.append(row)
+    if cfg["sections"]["api"]:
+        for slot in admin_key_slots(cfg):
+            env = slot["env"]
+            if not slot["present"] or not slot["enabled"]:
+                continue
+            if not (cfg_alerts.get(env) or {}).get("on") and not all_accounts:
+                continue
+            data = _api_now(env, slot["provider"])
+            if data.get("ok"):
+                rows.append({"key": env, "kind": "budget", "name": slot["name"],
+                             "spend_usd": data.get("month_to_date_usd"), "period_start": data.get("period_start"),
+                             "fetched_at": datetime.fromtimestamp(data.get("_at") or time.time(), timezone.utc).isoformat()})
+    return rows
+
+
+def hook_worker() -> None:
+    """The post-turn job: only in the gateway process with a paired phone and an alert switched on."""
+    state = push_state()
+    if not (state["supported"] and state["in_gateway"] and state["paired"]):
+        return
+    cfg_alerts = {k: e for k, e in alerts.load_alerts(_alerts_dir()).items() if e.get("on")}
+    if not cfg_alerts:
+        return
+    rows = collect_rows(cfg_alerts)
+    if rows:
+        run_alerts(rows, state)
+
+
+def on_post_llm_call(platform: Any = None, **_kwargs: Any) -> None:
+    """``post_llm_call`` hook: returns at once. Skips cron runs and delegated subagents, runs at most
+    once a minute, and hands the work to one daemon thread (single-flight via ``_spawn``'s tag)."""
+    try:
+        if str(platform or "").strip().lower() in SKIP_PLATFORMS:
+            return None
+        now = time.monotonic()
+        with _lock:
+            if _hook_state["last"] and now - _hook_state["last"] < ALERTS_HOOK_MIN_S:
+                return None
+            _hook_state["last"] = now
+        _spawn("alerts-hook", hook_worker)
+    except Exception:  # a hook must never break a turn
+        logger.debug("plan-usage: alerts hook failed", exc_info=True)
+    return None
+
+
+def _alert_kind_guess(key: str, stored: Optional[dict]) -> str:
+    if stored and stored.get("kind") in alerts.KINDS:
+        return alerts.key_kind(key, stored.get("kind"))
+    if key == alerts.NOUS_KEY:
+        with _lock:
+            cached = dict(_nous_cache)
+        return "window" if cached.get("usage_window") else "credit"
+    return alerts.key_kind(key)
+
+
+def alerts_payload(state: Optional[dict] = None) -> dict:
+    state = state or push_state()
+    directory = _alerts_dir()
+    cfg = alerts.load_alerts(directory)
+    ledger = alerts.read_json(directory / alerts.LEDGER_FILE)
+    profile, now = _profile_name(), time.time()
+    out = {}
+    for key, entry in cfg.items():
+        out[key] = {"on": bool(entry.get("on")), "value": entry.get("value"), "kind": entry.get("kind") or _alert_kind_guess(key, entry),
+                    "status": alerts.status_for(key, entry, ledger, profile=profile, paired=state["paired"], now=now)}
+    return {"supported": state["supported"], "reason": state["reason"], "paired": state["paired"],
+            "pair_hint": None if state["paired"] else state["pair_hint"], "defaults": dict(alerts.DEFAULTS),
+            "alerts": out}
+
+
+def save_alert(body: Any) -> dict:
+    body = body if isinstance(body, dict) else {}
+    key = str(body.get("key") or "")
+    if not alerts.valid_key(key):
+        return {"ok": False, "error": "invalid", "message": "Unknown account."}
+    on = body.get("on") is True
+    directory = _alerts_dir()
+    stored = alerts.load_alerts(directory).get(key)
+    hint = body.get("kind") if key == alerts.NOUS_KEY and body.get("kind") in ("window", "credit") else None
+    kind = alerts.key_kind(key, hint) if hint else _alert_kind_guess(key, stored)
+    # The Nous card's value is a % or a $ depending on the plan: a stored value of the other kind is
+    # not reused (the desktop sends the kind it shows; set_alert stores it).
+    stored_value = (stored or {}).get("value") if (stored or {}).get("kind") == kind else None
+    value = body.get("value")
+    if value is not None:
+        value, err = alerts.validate_value(kind, value)
+        if err:
+            return {"ok": False, "error": "invalid", "message": err}
+    elif on and stored_value is None and alerts.DEFAULTS.get(kind) is None:
+        return {"ok": False, "error": "invalid", "message": "Enter a monthly budget first."}
+    elif on and stored_value is None:
+        value = alerts.DEFAULTS[kind]
+    state = push_state()
+    if on and not state["supported"]:
+        return {"ok": False, "error": "unsupported", "message": state["reason"]}
+    if on and not state["paired"]:
+        return {"ok": False, "error": "no_phone", "message": state["pair_hint"] or PAIR_HINT}
+    try:
+        entry = alerts.set_alert(directory, key, on, value, kind, time.time())
+    except ValueError as exc:
+        return {"ok": False, "error": "invalid", "message": str(exc).capitalize() + "."}
+    except alerts.LockTimeout:
+        return {"ok": False, "error": "busy", "message": "Alert settings are busy; try again."}
+    except OSError as exc:
+        logger.warning("plan-usage: alert settings unreadable (%s)", exc)
+        return {"ok": False, "error": "unreadable", "message": "The alert settings file could not be read; nothing was changed."}
+
+    def clear_status(data: dict):  # a toggle starts the card fresh
+        ledger = alerts.normalize_ledger(data)
+        ledger["status"].pop(f"{alerts.ledger_scope(key, _profile_name())}|{key}", None)
+        data.clear()
+        data.update(ledger)
+
+    try:
+        alerts.update_file(directory, alerts.LEDGER_FILE, clear_status)
+    except (alerts.LockTimeout, OSError):
+        pass
+    if on and entry.get("on"):
+        # Q2=A: already past a level -> one alert now, from the latest reading if it is fresh.
+        rows = _known_rows([key])
+        if rows:
+            _spawn("alerts-arm", lambda: run_alerts(rows))
+    return alerts_payload()
+
+
+def _rearm_key(key: str) -> Optional[dict]:
+    """Re-arm one key in this profile's scope; None on success, else an ok:false error body."""
+    scope = alerts.ledger_scope(key, _profile_name())
+
+    def apply(data: dict):
+        ledger, _dropped = alerts.rearm(data, key, scope)
+        data.clear()
+        data.update(ledger)
+
+    try:
+        alerts.update_file(_alerts_dir(), alerts.LEDGER_FILE, apply)
+    except alerts.LockTimeout:
+        return {"ok": False, "error": "busy", "message": "Alert records are busy; try again."}
+    except OSError as exc:
+        logger.warning("plan-usage: alert ledger unreadable (%s)", exc)
+        return {"ok": False, "error": "unreadable", "message": "The alert record file could not be read; nothing was changed."}
+    return None
+
+
+def rearm_alert(body: Any) -> dict:
+    """``POST /alerts/rearm``: the card's Re-arm button. Clears this profile's sent marks for one key;
+    nothing is sent here (a level still passed alerts again at the next reading)."""
+    body = body if isinstance(body, dict) else {}
+    key = str(body.get("key") or "")
+    if not alerts.valid_key(key):
+        return {"ok": False, "error": "invalid", "message": "Unknown account."}
+    return _rearm_key(key) or alerts_payload()
+
+
+def _known_rows(keys: list[str]) -> list[dict]:
+    """The latest remembered readings for ``keys`` (this profile), back in row shape."""
+    ledger = alerts.normalize_ledger(alerts.read_json(_alerts_dir() / alerts.LEDGER_FILE))
+    profile = _profile_name()
+    rows = []
+    for key in keys:
+        rec = ledger["readings"].get(f"{alerts.ledger_scope(key, profile)}|{key}")
+        if not rec:
+            continue
+        row = {"key": key, "kind": rec.get("kind"), "name": rec.get("name")}
+        for field in ("windows", "balance_usd", "spend_usd", "period_start", "fetched_at"):
+            if field in rec:
+                row[field] = rec[field]
+        rows.append(row)
+    return rows
+
+
+def evaluate_rows(body: Any) -> dict:
+    rows = body.get("rows") if isinstance(body, dict) else None
+    rows = alerts.clean_rows(rows)
+    if rows:
+        _spawn("alerts-eval", lambda: run_alerts(rows))
+    return {"ok": True}
+
+
+# ── /plan-usage (gateway / CLI slash command; plain text, no model call) ─────
+
+ICON_CLAUDE = "\u2734\ufe0f"   # ✴️ orange star, the nearest emoji to Claude's mark (Claude and Claude Code)
+ICON_CHATGPT = "\u26ab"        # ⚫ OpenAI's mono look
+ICON_NOUS = "\U0001f7e3"       # 🟣
+ICON_SPEND = "\U0001f4b3"      # 💳
+ICON_ALERT = "\U0001f514"      # 🔔
+SECTION_ICONS = {"claude": ICON_CLAUDE, "claude_code": ICON_CLAUDE, "codex": ICON_CHATGPT}
+
+
+def _tone_dot(used: Optional[float]) -> str:
+    """The status-bar chip colours (toneForUsed in plugin.js): green < 80%, yellow 80-89%, red 90%+."""
+    if used is None:
+        return "\u26aa"                 # ⚪ unknown
+    if used >= 90:
+        return "\U0001f534"             # 🔴
+    if used >= 80:
+        return "\U0001f7e1"             # 🟡
+    return "\U0001f7e2"                 # 🟢
+
+
+def _window_text(w: dict, now: Optional[float] = None) -> str:
+    """One window line: ``🟢 5h 26% · resets 9:40 PM``."""
+    win = alerts.window_kind(w.get("label"), alerts.parse_time(w.get("reset_at")), alerts.parse_time(w.get("fetched_at")),
+                             w.get("scope"))
+    name = alerts.window_name(win)
+    used = alerts._num(w.get("used_pct", w.get("used_percent")))
+    text = f"{_tone_dot(used)} {name[:1].upper() + name[1:]} {alerts.pct(used)}"
+    reset = alerts.parse_time(w.get("reset_at"))
+    if reset:
+        text += f" · resets {alerts.hhmm(reset, now)}"
+    return text
+
+
+def plan_usage_text(refresh: bool = True) -> str:
+    """Every visible account's windows, Nous limits or credits, Admin-key spend and one line per
+    alert. Plan windows come from core's usage fetch (single-account providers) and from the latest
+    readings the desktop posted; nothing here calls a model."""
+    directory = _alerts_dir()
+    cfg_alerts = alerts.load_alerts(directory)
+    fresh = []
+    if refresh:
+        try:
+            fresh = collect_rows(cfg_alerts, all_accounts=True)
+        except Exception:
+            logger.debug("plan-usage: command refresh failed", exc_info=True)
+    state = push_state()
+    if fresh:
+        try:
+            if state["in_gateway"]:
+                _spawn("alerts-cmd", lambda: run_alerts(fresh, state))
+            else:  # record only (classic CLI / host child)
+                run_alerts(fresh, {**state, "in_gateway": False})
+        except Exception:
+            logger.debug("plan-usage: command evaluate failed", exc_info=True)
+    ledger = alerts.normalize_ledger(alerts.read_json(directory / alerts.LEDGER_FILE))
+    profile, now = _profile_name(), time.time()
+    by_key = {r["key"]: r for r in fresh}
+    cfg = load_config()
+    disabled = set(cfg["disabled"])
+    blocks: list[list[str]] = []
+    shown_names: dict[str, str] = {}
+
+    def reading(key: str) -> Optional[dict]:
+        if key in by_key:
+            return by_key[key]
+        rec = ledger["readings"].get(f"{alerts.ledger_scope(key, profile)}|{key}")
+        return rec if rec and now - (alerts._num(rec.get("at")) or 0) <= 24 * 3600 else None
+
+    for section, provider in POOL_PROVIDERS.items():
+        if not cfg["sections"][section]:
+            continue
+        icon = SECTION_ICONS[section]
+        for row in pool_accounts(provider, cfg["names"], disabled).get("accounts", []):
+            shown_names[row["key"]] = row["name"]
+            if not row["enabled"] or row["api_key"]:
+                continue
+            rec = reading(row["key"])
+            wins = (rec or {}).get("windows") or []
+            if row["dead"]:
+                blocks.append([f"{icon} {row['name']} · unavailable"])
+            elif wins:
+                age = alerts._num((rec or {}).get("at"))
+                stamp = f" (as of {alerts.hhmm(age, now)})" if age and now - age > alerts.STALE_S["window"] else ""
+                blocks.append([f"{icon} {row['name']}{stamp}"] + [_window_text(w, now) for w in wins])
+            else:
+                blocks.append([f"{icon} {row['name']} · no reading yet"])
+    if cfg["sections"]["nous"]:
+        rec = reading(alerts.NOUS_KEY)
+        if rec and rec.get("kind") == "window" and rec.get("windows"):
+            blocks.append([f"{ICON_NOUS} Nous Portal"] + [_window_text(w, now) for w in rec["windows"]])
+        elif rec and rec.get("kind") == "credit":
+            blocks.append([f"{ICON_NOUS} Nous Portal · credits {alerts.money(alerts._num(rec.get('balance_usd')))}"])
+    if cfg["sections"]["api"]:
+        for slot in admin_key_slots(cfg):
+            if not slot["present"] or not slot["enabled"]:
+                continue
+            rec = reading(slot["env"])
+            spend = alerts._num((rec or {}).get("spend_usd"))
+            blocks.append([f"{ICON_SPEND} {slot['name']} · {alerts.money(spend)} this month" if spend is not None
+                           else f"{ICON_SPEND} {slot['name']} · no reading yet"])
+    if not blocks:
+        blocks.append(["Plan Usage: no reading yet."])
+    on = {k: e for k, e in cfg_alerts.items() if e.get("on")}
+    if on:
+        alert_lines = []
+        for key, entry in on.items():
+            st = alerts.status_for(key, entry, ledger, profile=profile, paired=state["paired"], now=now)
+            value = entry.get("value")
+            level = (alerts.pct(value) if entry.get("kind") == "window" else alerts.money(alerts._num(value)))
+            alert_lines.append(f"{ICON_ALERT} {_alert_label(key, cfg, shown_names)} at {level}: {st['text']}")
+        blocks.append(alert_lines)
+    return "\n\n".join("\n".join(b) for b in blocks)
+
+
+def _alert_label(key: str, cfg: dict, shown: Optional[dict] = None) -> str:
+    if key == alerts.NOUS_KEY:
+        return "Nous Portal"
+    if key in ADMIN_ENVS:
+        return cfg.get("key_names", {}).get(key) or _default_key_name("anthropic" if key.startswith("ANTHROPIC") else "openai")
+    return (shown or {}).get(key) or cfg.get("names", {}).get(key) or key
+
+
+def _shown_names(cfg: dict) -> dict[str, str]:
+    """Display name of every pooled / login account (the names the status bar and /plan-usage show)."""
+    names: dict[str, str] = {}
+    disabled = set(cfg["disabled"])
+    for provider in POOL_PROVIDERS.values():
+        try:
+            for row in pool_accounts(provider, cfg["names"], disabled).get("accounts", []):
+                names[row["key"]] = row["name"]
+        except Exception:
+            logger.debug("plan-usage: pool read failed for %s", provider, exc_info=True)
+    return names
+
+
+REARM_USAGE = "Usage: /plan-usage rearm <account name> (or: /plan-usage rearm all)"
+
+
+def plan_usage_rearm_text(arg: str) -> str:
+    """``/plan-usage rearm <name|all>``: re-arm alert-enabled accounts by display name (case-insensitive,
+    an unambiguous start of the name is enough). Sends nothing."""
+    cfg = load_config()
+    on = [k for k, e in alerts.load_alerts(_alerts_dir()).items() if e.get("on")]
+    if not on:
+        return f"{ICON_ALERT} No push alerts are on."
+    shown = _shown_names(cfg)
+    labels = {k: _alert_label(k, cfg, shown) for k in on}
+    choices = ", ".join(sorted(labels.values(), key=str.lower))
+    want = re.sub(r"\s+", " ", arg or "").strip().lower()
+    if not want:
+        return f"{REARM_USAGE}\nAlerts on: {choices}"
+    if want == "all":
+        keys = list(on)
+    else:
+        keys = [k for k, name in labels.items() if name.lower() == want]
+        if not keys:
+            keys = [k for k, name in labels.items() if name.lower().startswith(want)]
+        if not keys:
+            return f"{ICON_ALERT} No alert named \"{arg.strip()[:NAME_MAX]}\". Alerts on: {choices}"
+        if len(keys) > 1:
+            return f"{ICON_ALERT} \"{arg.strip()[:NAME_MAX]}\" matches {', '.join(labels[k] for k in keys)}; type more of the name."
+    done, failed = [], None
+    for key in keys:
+        err = _rearm_key(key)
+        if err:
+            failed = err["message"]
+            break
+        done.append(labels[key])
+    if failed:
+        return f"{ICON_ALERT} Could not re-arm: {failed}" + (f" (re-armed {', '.join(done)})" if done else "")
+    return (f"{ICON_ALERT} Re-armed {', '.join(done)}. If usage is still past a level, "
+            f"the next reading alerts again.")
+
+
+def plan_usage_command(raw_args: str = "", **_kwargs: Any) -> str:
+    """``/plan-usage`` handler (sync on purpose: sends never run on the gateway's event loop).
+    ``/plan-usage rearm <name|all>`` re-arms alerts; anything else prints the usage text."""
+    args = str(raw_args or "").strip()
+    head, _, rest = args.partition(" ")
+    try:
+        if head.lower() in ("rearm", "re-arm"):
+            return plan_usage_rearm_text(rest)
+        return plan_usage_text(refresh=True)
+    except Exception as exc:
+        logger.warning("plan-usage: /plan-usage failed (%s)", type(exc).__name__)
+        return f"Plan Usage: could not read usage ({type(exc).__name__})."
+
+
 # ── routes ───────────────────────────────────────────────────────────────────
 
 @router.get("/status")
@@ -1080,3 +1822,23 @@ def post_default(body: dict):
 def get_usage(force: Optional[str] = None):
     """30-day usage per profile for the Settings page. Read-only; no path, profile or days parameter."""
     return build_usage(force=str(force or "").strip().lower() in ("1", "true", "yes"))
+
+
+@router.get("/alerts")
+def get_alerts():
+    return alerts_payload()
+
+
+@router.post("/alerts")
+def post_alerts(body: dict):
+    return save_alert(body)
+
+
+@router.post("/alerts/rearm")
+def post_alerts_rearm(body: dict):
+    return rearm_alert(body)
+
+
+@router.post("/alerts/evaluate")
+def post_alerts_evaluate(body: dict):
+    return evaluate_rows(body)

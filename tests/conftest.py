@@ -212,3 +212,86 @@ def usage_core(fake_module, tmp_path):
                 named_profile_is_live=lambda p: Path(p).is_dir() and (Path(p) / "config.yaml").is_file(),
                 profile_name_for_home=profile_name_for_home)
     return state
+
+
+# ── fake gateway status + outbound send + core usage fetch (tests/test_alerts.py) ──
+
+@pytest.fixture
+def push_core(fake_module, tmp_path):
+    """Fake ``gateway.status``, ``gateway.outbound.send``, ``hermes_constants`` and
+    ``agent.account_usage.fetch_account_usage``.
+
+    ``state["record"]`` is the gateway_state.json content (None = gateway not running); by default this
+    test process IS the gateway and the default profile's phone is paired. ``state["profile_records"]``
+    maps a named profile to its own ``profiles/<name>/gateway_state.json``. ``runtime_status_pid_is_live``
+    says a record is live when its pid is in ``state["live_pids"]`` (core never deletes the file).
+    ``state["result"]`` is what ``send_message_tool`` returns (dict, JSON-encoded like core),
+    ``state["sent"]`` collects messages, ``state["on_send"]`` (callable(args)) runs before each send.
+    ``state["snapshots"][provider]`` is what ``fetch_account_usage`` returns; ``state["fetches"]`` logs calls.
+    ``state["profile"](name)`` switches the active profile home."""
+    import json as _json
+    import os as _os
+
+    root = tmp_path / "hroot"
+    root.mkdir(exist_ok=True)
+    state = {"root": root, "home": root, "sent": [], "result": {"success": True}, "raise": None,
+             "record": {"pid": _os.getpid(), "platforms": {"push": {"state": "connected"}}},
+             "profile_records": {}, "live_pids": {_os.getpid()}, "on_send": None,
+             "status_paths": [], "snapshots": {}, "fetches": []}
+
+    def profile(name):
+        state["home"] = root if name == "default" else root / "profiles" / name
+        state["home"].mkdir(parents=True, exist_ok=True)
+
+    state["profile"] = profile
+
+    def read_runtime_status(path=None):
+        state["status_paths"].append(path)
+        if path is not None and Path(path).parent != root:
+            rec = state["profile_records"].get(Path(path).parent.name)
+        else:
+            rec = state["record"]
+        return _json.loads(_json.dumps(rec)) if rec is not None else None
+
+    def runtime_status_pid_is_live(record):
+        return isinstance(record, dict) and record.get("pid") in state["live_pids"]
+
+    def send_message_tool(args, **kw):
+        if state["on_send"] is not None:
+            state["on_send"](args)
+        if state["raise"] is not None:
+            raise state["raise"]
+        state["sent"].append(dict(args))
+        return _json.dumps(state["result"])
+
+    def fetch_account_usage(provider, **kw):
+        state["fetches"].append(provider)
+        snap = state["snapshots"].get(provider)
+        if isinstance(snap, Exception):
+            raise snap
+        return snap
+
+    def profile_name_for_home(path):
+        p = Path(path)
+        if p == root:
+            return "default"
+        return p.name if p.parent.name == "profiles" else None
+
+    fake_module("gateway.status", read_runtime_status=read_runtime_status,
+                runtime_status_pid_is_live=runtime_status_pid_is_live)
+    fake_module("gateway.outbound.send", send_message_tool=send_message_tool)
+    fake_module("agent.account_usage", fetch_account_usage=fetch_account_usage)
+    fake_module("hermes_constants", get_default_hermes_root=lambda: root, get_hermes_home=lambda: state["home"],
+                profile_name_for_home=profile_name_for_home)
+    return state
+
+
+def usage_snapshot(windows, fetched_at=None, unavailable_reason=None):
+    """Stand-in for agent.account_usage.AccountUsageSnapshot (windows = [(label, used, reset_dt)])."""
+    from datetime import datetime, timezone
+
+    return types.SimpleNamespace(
+        provider="x", source="test", fetched_at=fetched_at or datetime.now(timezone.utc),
+        unavailable_reason=unavailable_reason,
+        windows=tuple(types.SimpleNamespace(label=lbl, used_percent=used, reset_at=reset, scope="account")
+                      for lbl, used, reset in windows))

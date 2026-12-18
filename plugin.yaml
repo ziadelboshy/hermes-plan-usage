@@ -2,12 +2,12 @@ manifest_version: 2
 name: plan-usage
 label: Plan Usage
 kind: standalone
-version: 0.5.0
+version: 0.6.0
 author: Ziad Osama El-Boshy (ziadelboshy)
 license: MIT
 homepage: https://github.com/ziadelboshy/hermes-plan-usage
-requires_hermes: ">=0.23.0"
-tags: [desktop, usage, quota, status-bar]
+requires_hermes: ">=1.0.7"
+tags: [desktop, usage, quota, status-bar, push]
 description: >
   Desktop status-bar chips for plan usage across providers: Claude, ChatGPT/Codex and Claude Code
   (subscription provider plugin) 5-hour/weekly windows for every account in Hermes's credential pool (each with its own
@@ -15,9 +15,13 @@ description: >
   API spend from optional Anthropic/OpenAI Admin keys. Usage windows come from Hermes's own
   usage cache; the plugin never reads or sends a subscription token. Its Settings page adds 30-day
   usage trends by profile or provider, read only while the page is open from each profile's session
-  database through Hermes's public read-only reader (needs Hermes 0.23.3+; nothing is stored).
+  database through Hermes's public read-only reader (nothing is stored). Optional phone push alerts
+  (Hermes Mobile app connector) at a chosen % of each plan window and at 99%, at a low Nous credit
+  balance and $0, or at 90%/100% of a monthly Admin-key budget; after a turn the gateway asks Hermes for
+  fresh usage only for accounts with an alert on (at most every 2 minutes per provider). Adds the
+  /plan-usage command (plain text, no model call).
 provides_tools: []
-provides_hooks: []
+provides_hooks: [post_llm_call]
 config_schema:
   anthropic_admin_key:
     type: secret
