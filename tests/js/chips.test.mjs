@@ -63,10 +63,59 @@ test('single account: a pool cooldown (row.limit) marks it limited with its rese
     { providers: [{ slug: 'anthropic', limit: { scope: 'account', resets_at: reset }, usage: { windows: [{ label: 'Current week', used_percent: 40 }] } }] }, 'anthropic')
   assert.equal(r.state, 'limited')
   assert.equal(r.resets_at, reset)
-  const [r2] = t.joinUsage({ accounts: [row('a:1', 'Main')] },
-    { providers: [{ slug: 'anthropic', usage: { windows: [{ label: 'Current session', used_percent: 100, resets_at: reset }] } }] }, 'anthropic')
+  // A Claude 100% is trusted after a climb (97 first), so the account reads limited.
+  const opts = used => ({ providers: [{ slug: 'anthropic', usage: { windows: [{ label: 'Current session', used_percent: used, resets_at: reset }] } }] })
+  t.joinUsage({ accounts: [row('a:climb', 'Main')] }, opts(97), 'anthropic')
+  const [r2] = t.joinUsage({ accounts: [row('a:climb', 'Main')] }, opts(100), 'anthropic')
   assert.equal(r2.state, 'limited')
   assert.equal(r2.resets_at, reset)
+})
+
+test('Claude 100% with no climb (core bug #145660) shows "1%?", is not limited and warns nothing', () => {
+  const reset = iso(4 * H)
+  const options = used => ({ providers: [{ slug: 'anthropic', usage: { windows: [
+    { label: 'Current session', used_percent: used, resets_at: reset }, { label: 'Current week', used_percent: 30, resets_at: iso(5 * D) }] } }] })
+  const section = { accounts: [row('a:bug', 'Main', { is_default: true })] }
+  for (let i = 0; i < 3; i++) {  // core keeps reporting 100 until 2%: every repeat stays suspect
+    const [r] = t.joinUsage(section, options(100), 'anthropic')
+    assert.equal(r.state, 'ready')
+    assert.equal(r.resets_at, null)
+    assert.equal(r.windows[0].suspect, true)
+    assert.equal(r.windows[0].used_percent, 1)
+    assert.equal(r.windows[0].raw_used, 100)
+    assert.equal(t.winPct(r.windows[0]), '1%?')
+  }
+  const [two] = t.joinUsage(section, options(2), 'anthropic')
+  assert.equal(two.windows[0].suspect, undefined)
+  assert.equal(t.winPct(two.windows[0]), '2%')
+})
+
+test('Claude guard: pooled rows, a real cooldown is kept, ChatGPT is never guarded', () => {
+  const reset = iso(4 * H)
+  const win = { label: 'Current session', used_percent: 100, resets_at: reset }
+  // core marked the pooled account limited from the false 100: undone
+  const pooled = t.joinUsage({ accounts: [row('a:p1', 'P1')] },
+    { providers: [{ slug: 'anthropic', usage: { accounts: [{ label: 'P1', windows: [win], state: 'limited', resets_at: reset }] } }] }, 'anthropic')
+  assert.equal(pooled[0].state, 'ready')
+  // a pool cooldown with its own reset time stays limited
+  const cool = iso(20 * 60_000)
+  const kept = t.joinUsage({ accounts: [row('a:p2', 'P2')] },
+    { providers: [{ slug: 'anthropic', usage: { accounts: [{ label: 'P2', windows: [win], state: 'limited', resets_at: cool }] } }] }, 'anthropic')
+  assert.equal(kept[0].state, 'limited')
+  // Codex 100 is real
+  const [cx] = t.joinUsage({ accounts: [row('c:g', 'G')] },
+    { providers: [{ slug: 'openai-codex', usage: { windows: [{ label: 'Session', used_percent: 100, resets_at: reset }] } }] }, 'openai-codex')
+  assert.equal(cx.state, 'limited')
+  assert.equal(cx.windows[0].suspect, undefined)
+  // a new window (different reset) does not inherit trust
+  t.guardClaudeWindow({ label: 'Current week', used_percent: 90, resets_at: iso(2 * D) }, 'a:w', 'anthropic')
+  assert.equal(t.guardClaudeWindow({ label: 'Current week', used_percent: 100, resets_at: iso(2 * D) }, 'a:w', 'anthropic').suspect, undefined)
+  assert.equal(t.guardClaudeWindow({ label: 'Current week', used_percent: 100, resets_at: iso(9 * D) }, 'a:w', 'anthropic').suspect, true)
+})
+
+test('alert rows carry core\'s raw value, so the backend guard decides', () => {
+  const ws = t.alertWindows([{ label: 'Current session', used_percent: 1, raw_used: 100, suspect: true, resets_at: iso(H) }], 'anthropic', 'a:r', null)
+  assert.equal(ws[0].used_pct, 100)
 })
 
 test('a Free-plan 30-day "Session" window keeps the name Monthly in its last week and last hours', () => {

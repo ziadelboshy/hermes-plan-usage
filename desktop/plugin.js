@@ -90,6 +90,13 @@ function fmtPct(used) {
   return `${Math.floor(bp / 100)}%`
 }
 
+/** A window's percent for display: a guarded Claude 100 (see guardClaudeWindow) reads "1%?". */
+function winPct(w) {
+  return w?.suspect ? '1%?' : fmtPct(w?.used_percent)
+}
+
+const SUSPECT_NOTE = 'Hermes reports 100%; most likely 1% (Hermes bug NousResearch/hermes-agent#145660)'
+
 /** Epoch ms -> ISO, or null for a value Date cannot represent (toISOString would throw). */
 function msToIso(ms) {
   const d = new Date(Number(ms))
@@ -137,6 +144,51 @@ function fixWindow(w, accountKey = '') {
     if (label) return { ...w, label, short: shortLabel(label) }
   }
   return w.short ? w : { ...w, short: shortLabel(w.label) }
+}
+
+// Hermes core reads a Claude utilization of exactly 1 (%) as 100 (fraction scaling, upstream
+// NousResearch/hermes-agent#145660) and keeps reporting 100 until the window reaches 2%. A Claude
+// window at exactly 100 is trusted only when the previous trusted reading of that window (same reset,
+// this desktop session) was 50%+; otherwise it is shown as "1%?" and does not mark the account
+// limited or trigger warnings. `raw_used` keeps core's value: alert rows send it unchanged, and the
+// backend applies the same rule with its persistent ledger.
+const CLAUDE_GUARD_SLUGS = new Set(['anthropic', CLAUDE_CODE])
+const CLAUDE_TRUST_PCT = 50
+const _claudeLast = new Map()  // `${accountKey}|${label}` -> { used, reset, suspect }
+
+function guardClaudeWindow(w, accountKey = '', slug = '') {
+  if (!CLAUDE_GUARD_SLUGS.has(slug) || !w) return w
+  const used = Number(w.used_percent)
+  if (!Number.isFinite(used)) return w
+  const mem = `${accountKey}|${String(w.label || '').toLowerCase()}`
+  const reset = w.resets_at ? Date.parse(w.resets_at) : NaN
+  const prev = _claudeLast.get(mem)
+  const sameWindow = prev && (Number.isFinite(reset) && Number.isFinite(prev.reset)
+    ? Math.abs(prev.reset - reset) < SAME_WINDOW_MS : !Number.isFinite(reset) && !Number.isFinite(prev.reset))
+  if (used === 100) {
+    const trusted = sameWindow && !prev.suspect && prev.used >= CLAUDE_TRUST_PCT
+    if (!trusted) {
+      _claudeLast.set(mem, { used, reset, suspect: true })
+      return { ...w, used_percent: 1, raw_used: 100, suspect: true }
+    }
+  }
+  _claudeLast.set(mem, { used, reset, suspect: false })
+  return w
+}
+
+/** Claude rows: guard each window; a 'limited' state that came only from guarded windows is undone. */
+function guardClaudeRow(row, slug) {
+  if (!CLAUDE_GUARD_SLUGS.has(slug) || !row.windows?.length) return row
+  const ws = row.windows.map(w => guardClaudeWindow(w, row.key, slug))
+  if (!ws.some(w => w.suspect)) return row
+  const out = { ...row, windows: ws }
+  if (out.state === 'limited' && !isLimited(ws, slug)) {
+    // Keep a real pool cooldown: its reset differs from every suspect window's reset.
+    const r = Date.parse(out.resets_at || '')
+    const fromSuspect = !Number.isFinite(r) || ws.some(w => w.suspect && Math.abs(Date.parse(w.resets_at || '') - r) < 60000)
+    if (fromSuspect) { out.state = 'ready'; out.resets_at = null }
+  }
+  return out
 }
 
 function toneForUsed(maxUsed) {
@@ -213,7 +265,7 @@ function joinUsage(section, options, slug) {
     if (used.size === usage.accounts.length) {
       for (const row of leftover) if (!row.dead && !row.api_key && row.state !== 'unavailable') row.duplicate = true
     }
-    return rows
+    return rows.map(r => guardClaudeRow(r, slug))
   }
   const live = rows.filter(r => !r.dead && r.state !== 'unavailable')
   if (live.length === 1) {
@@ -228,7 +280,7 @@ function joinUsage(section, options, slug) {
       live[0].resets_at = limit.resets_at || null
     }
   }
-  return rows
+  return rows.map(r => guardClaudeRow(r, slug))
 }
 
 /** Default (first live), the one Hermes is on now (first not limited), and the next fallback. */
@@ -323,10 +375,11 @@ function accountChip(acc, family, slug) {
   const inText = acct.length ? acct : ws
   const maxUsed = Math.max(...inText.map(w => Number(w.used_percent) || 0))
   const modelFull = ws.some(w => windowScope(w, slug) !== 'account' && Number(w.used_percent) >= 100)
-  const text = `${acc.name} ${inText.map(w => `${w.short || shortLabel(w.label)} ${fmtPct(w.used_percent)}`).join(' · ')}`
+  const text = `${acc.name} ${inText.map(w => `${w.short || shortLabel(w.label)} ${winPct(w)}`).join(' · ')}`
   const lines = [
     `${acc.name} — ${family}`,
-    ...ws.map(w => `${w.label}: ${fmtPct(w.used_percent)} used${w.resets_at ? ` · ${fmtReset(w.resets_at)}` : ''}`),
+    ...ws.map(w => `${w.label}: ${winPct(w)} used${w.resets_at ? ` · ${fmtReset(w.resets_at)}` : ''}`),
+    ws.some(w => w.suspect) ? SUSPECT_NOTE : null,
     acc.state === 'limited' ? `Limit reached${acc.resets_at ? ` · ${fmtReset(acc.resets_at)}` : ''}` : null,
     // A provider's own login is not a fallback pool: Hermes uses it only in chats on that provider.
     acc.login ? `Used by chats on the ${CLAUDE_CODE} provider` :
@@ -669,7 +722,7 @@ function alertWindows(windows, slug, accountKey, fetchedAt) {
   for (const raw of windows || []) {
     const w = fixWindow(raw, accountKey)
     const label = alertWindowLabel(w, slug)
-    const used = Number(w.used_percent)
+    const used = Number(w.raw_used ?? w.used_percent)  // core's value: the backend applies the 100% guard
     if (!label || !Number.isFinite(used)) continue
     const prev = byLabel.get(label)
     if (prev && prev.used_pct >= used) continue
@@ -1159,7 +1212,7 @@ function liveAccount(a, slug) {
   const ws = (a.windows || []).map(w => fixWindow(w, a.key))
   const acct = ws.filter(w => windowScope(w, slug) === 'account')
   const shown = acct.length ? acct : ws
-  const meta = shown.length ? shown.map(w => `${w.short || shortLabel(w.label)} ${fmtPct(w.used_percent)}`).join(' · ')
+  const meta = shown.length ? shown.map(w => `${w.short || shortLabel(w.label)} ${winPct(w)}`).join(' · ')
     : a.state === 'limited' ? 'limit reached' : a.state === 'unavailable' ? 'signed out' : 'no usage data yet'
   return `${a.name}: ${meta}`
 }
@@ -1634,7 +1687,7 @@ function SettingsPage() {
 export const _test = {
   warnMark, alreadyWarned, fallbackWarnings, joinUsage, currentProfile, scoped, openSettings, shortLabel, nousWindows,
   nousChipModel, fixWindow, poolOrder, sectionView, windowScope, isLimited, fmtPct, fmtWhen, msToIso, anyLoading, pollMs,
-  rowsWaiting,
+  rowsWaiting, guardClaudeWindow, guardClaudeRow, winPct, SUSPECT_NOTE, _claudeLast,
   ALERTS_KEY, ALERT_FIELD, PAIR_HINT, anyAlertOn, alertKindFor, nousAlertKind, validateAlertValue, alertModel, alertWindowLabel,
   alertSwitchAction, alertFieldAction,
   alertWindows, alertRows, evaluateAlerts, saveAlert, rearmAlert, REARM_TIP,

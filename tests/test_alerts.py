@@ -123,18 +123,34 @@ def test_rows_for_keys_without_an_alert_are_ignored_but_remembered():
     assert msgs == [] and "*|openai-codex:ffff00" in led["readings"]
 
 
-def test_anthropic_exact_100_needs_confirmation():
+def test_anthropic_exact_100_without_a_climb_never_alerts():
     cfg = {"anthropic:abc123": on(80)}
     led = {}
     msgs, led = run([win_row(100.0)], cfg, led)
-    assert msgs == [] and led["pending"]          # core's 1% -> 100% bug: held back
-    msgs, led2 = run([win_row(100.0)], cfg, led, now=NOW + 30)
-    assert msgs == []                             # second 100.0 too soon
-    msgs, _ = run([win_row(100.0, fetched=NOW + 60)], cfg, led, now=NOW + 90)
-    assert len(msgs) == 1                         # confirmed 60 s+ later
-    # A 1% reading after the false 100 clears the hold.
-    _, led3 = run([win_row(1.0)], cfg, led, now=NOW + 40)
-    assert not led3["pending"]
+    assert msgs == [] and not led["sent"]         # core's 1% -> 100% bug: no alert, levels stay armed
+    # Core keeps reporting 100 until the window reaches 2%: repeated 100s minutes apart stay ignored.
+    for i in range(1, 6):
+        msgs, led = run([win_row(100.0, fetched=NOW + i * 120)], cfg, led, now=NOW + i * 120 + 5)
+        assert msgs == [] and not led["sent"]
+    # 2% follows; the levels are still armed for a real climb later in the window.
+    msgs, led = run([win_row(2.0, fetched=NOW + 900)], cfg, led, now=NOW + 905)
+    assert msgs == []
+    msgs, led = run([win_row(85.0, fetched=NOW + 1800)], cfg, led, now=NOW + 1805)
+    assert len(msgs) == 1 and "80%" in msgs[0]["text"]
+
+
+def test_anthropic_100_after_a_low_reading_is_still_the_bug():
+    cfg = {"anthropic:abc123": on(80)}
+    _, led = run([win_row(0.0)], cfg, seen({}))
+    msgs, led = run([win_row(100.0)], cfg, led, now=NOW + 60)
+    assert msgs == [] and not led["sent"]
+
+
+def test_anthropic_100_after_97_sends_the_99_alert():
+    cfg = {"anthropic:abc123": on(80)}
+    _, led = run([win_row(97.0)], cfg, seen({}))          # 80% alert goes out here
+    msgs, _ = run([win_row(100.0)], cfg, led, now=NOW + 60)
+    assert len(msgs) == 1 and "99% alert" in msgs[0]["text"]
 
 
 def test_anthropic_100_after_a_trusted_high_reading_fires_at_once():
@@ -1010,8 +1026,8 @@ def test_versions_and_manifest_agree():
     api_text = (ROOT / "dashboard" / "plugin_api.py").read_text("utf-8")
     yaml_text = (ROOT / "plugin.yaml").read_text("utf-8")
     manifest = json.loads((ROOT / "dashboard" / "manifest.json").read_text("utf-8"))
-    assert 'PLUGIN_VERSION = "0.6.1"' in api_text
-    assert "\nversion: 0.6.1\n" in yaml_text and manifest["version"] == "0.6.1"
+    assert 'PLUGIN_VERSION = "0.6.2"' in api_text
+    assert "\nversion: 0.6.2\n" in yaml_text and manifest["version"] == "0.6.2"
     assert 'requires_hermes: ">=1.0.7"' in yaml_text
     assert "provides_hooks: [post_llm_call]" in yaml_text
 

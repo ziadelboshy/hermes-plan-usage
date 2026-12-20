@@ -55,7 +55,7 @@ STALE_S = {"window": 15 * 60, "credit": 15 * 60, "budget": 2 * 3600}  # Admin sp
 FUTURE_SLACK_S = 300
 CLAIM_TTL_S = 6 * 60           # a send in flight blocks a second sender; the caller re-claims each
                                # message right before its send and stops waiting after 120 s
-GUARD_CONFIRM_S = 60           # Anthropic 100.0: a confirming reading must come this much later
+GUARD_TRUST_PCT = 50           # Anthropic 100.0 counts only after a trusted reading this high (same window)
 PRUNE_AFTER_S = 7 * 86400
 READING_KEEP_S = 7 * 86400
 CREDIT_MARGIN_MIN = 0.50
@@ -647,14 +647,15 @@ def _eval_windows(row, entry, ledger, scope, now, claim, first=False) -> list[di
         if used < 99:
             ledger["pending"].pop(rk, None)
         # Core reads an Anthropic utilization of exactly 1 (%) as 100 (fraction scaling, upstream
-        # #145660). A 100.0 counts only after a trusted reading of 50+ in this window, or when a second
-        # reading of 99+ comes 60 s or more after the first 100.0. Other readings are never held back.
+        # #145660), and keeps reporting 100 until the window reaches 2%, so repeated readings prove
+        # nothing. A 100.0 counts only when the previous trusted reading in this window was 50+ (it
+        # climbed there); otherwise it is treated as the bug: no alert, the levels stay armed. Real
+        # exhaustion climbs through the user level and 99 first. Other readings are never held back.
         if anthropic and used == 100.0:
             prev_used = _num(prev_same.get("used")) if prev_same else None
-            trusted = prev_used is not None and prev_used >= 50 and not prev_same.get("suspect")
-            if not trusted and not (pend and now - (_num(pend.get("since")) or now) >= GUARD_CONFIRM_S):
-                if pend is None:
-                    ledger["pending"][rk] = {"since": now, "reset": reset, "bucket": bucket}
+            trusted = prev_used is not None and prev_used >= GUARD_TRUST_PCT and not prev_same.get("suspect")
+            if not trusted:
+                ledger["pending"].pop(rk, None)
                 ledger["last"][rk] = {"used": used, "reset": reset, "bucket": bucket, "at": now, "suspect": True}
                 continue
         ledger["last"][rk] = {"used": used, "reset": reset, "bucket": bucket, "at": now}

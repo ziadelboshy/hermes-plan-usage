@@ -284,13 +284,17 @@ ids, titles or error text.
 
 ## Known issues
 
-- **Claude at 1% can show as 100%.** Hermes core reads Anthropic's `utilization` as a 0–1 fraction,
-  so exactly 1% used shows as 100% and can trigger a warning. Plan Usage shows what Hermes reports.
-  Upstream issue
+- **Claude at 1% is reported as 100%.** Hermes core reads Anthropic's `utilization` as a 0–1
+  fraction, so exactly 1% used comes back as 100% until the window reaches 2% (every Claude
+  subscription on the `anthropic` provider). Upstream issue
   [NousResearch/hermes-agent#145660](https://github.com/NousResearch/hermes-agent/issues/145660)
-  (open; fix PRs #139916 and #145663 are open). Push alerts ignore a single 100% reading unless
-  the previous reading was 50% or more, but an account that really sits at 1% still reads as
-  100% twice and can send one false 99% alert.
+  (open; fix PRs #139916 and #145663 are open). Plan Usage works around it: a Claude window at
+  exactly 100% counts only when the previous reading of that window was 50% or more (it climbed
+  there). Otherwise the chip shows **1%?** (the tooltip says Hermes reports 100%), the account is
+  not shown as limited, no warning shows and no push alert is sent; the alert stays armed. A real
+  climb (for example 97% then 100%) still sends the 99% alert. The status bar keeps its last
+  readings in memory, so right after a desktop reload an account that is truly at 100% shows
+  **1%?** until the window resets; push alerts use the saved ledger and are not affected.
 - Push alerts see use outside Hermes (claude.ai, the Claude Code CLI) only at the next reading.
   Admin-key spend lags a few hours. Pooled accounts alert only while the desktop status bar polls, and
   desktop-triggered alerts send only for the profile the gateway was launched with.
