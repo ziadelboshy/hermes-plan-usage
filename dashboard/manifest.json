@@ -2,7 +2,7 @@
   "name": "plan-usage",
   "label": "Plan Usage",
   "description": "Claude / ChatGPT / Claude Code plan windows per account, Nous plan limits or credits, Admin-key API spend, 30-day usage trends and phone push alerts",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "api": "plugin_api.py",
   "tab": { "path": "/plan-usage", "position": "end", "hidden": true }
 }

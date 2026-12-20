@@ -197,10 +197,13 @@ and logs a warning instead of starting over, so already-sent alerts are not sent
   and it may probe a configured custom endpoint. The plugin never receives a subscription token.
   Polling is capped at 10 minutes because Hermes stops showing usage older than 15 minutes.
 - Push alerts only (when at least one alert is on and a phone is paired): after a Hermes reply,
-  `agent.account_usage.fetch_account_usage(provider)` for single-account providers with an alert on,
-  at most once every 2 minutes per provider (10 minutes after an unavailable reading). Hermes calls
-  the Anthropic or ChatGPT usage endpoint with its own credential and may refresh that credential
-  after a 401, as it does for `/usage`. The Nous and Admin-spend reads above may also run then.
+  `agent.account_usage.fetch_account_usage(provider, read_only=True)` for single-account providers
+  with an alert on, at most once every 2 minutes per provider (10 minutes after an unavailable
+  reading). Hermes calls the Anthropic or ChatGPT usage endpoint with its own credential. With
+  `read_only=True` the ChatGPT/Codex read never refreshes, rotates or changes the credential (a 401
+  just leaves that reading unavailable); Hermes has no read-only variant for Anthropic yet, so its
+  own Anthropic fetcher may still refresh Hermes's OAuth token after a 401, as it does for `/usage`.
+  The Nous and Admin-spend reads above may also run then.
 - Push alerts only: the alert text is sent with `gateway.outbound.send.send_message_tool` (target
   `push`), from the gateway process only. This is an internal Hermes helper, not a formal plugin
   API (`hermes plugins validate` warns about it); the gateway's runtime status
@@ -248,8 +251,9 @@ and logs a warning instead of starting over, so already-sent alerts are not sent
 
 **What it does not do**: no telemetry or usage reporting, no subprocesses or shell commands, no
 tools, no model calls, no self-updating, no timers or scheduled jobs. One hook (`post_llm_call`)
-returns at once and does nothing unless a push alert is on, a phone is paired and it runs in the
-gateway; its work runs in one background thread. The `/plan-usage` command only formats text.
+returns at once: it skips cron and subagent turns and, at most once a minute, schedules one background
+thread. The pairing and alert checks run inside that thread, after it is scheduled: it does nothing
+further unless it runs in the gateway, a phone is paired and a push alert is on. The `/plan-usage` command only formats text.
 Other fetches run in short-lived background threads that start only when the status bar polls.
 Usage trends are read only while
 the Settings page is open, inside that request, with no timer or background thread. Key values and

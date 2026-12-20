@@ -92,7 +92,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "warn_near_limit": False,  # pop up a warning when the default account passes 90% (off: chips show it)
 }
 
-PLUGIN_VERSION = "0.6.0"
+PLUGIN_VERSION = "0.6.1"
 NOUS_TTL_S = 300
 API_TTL_S = 1800
 FAIL_TTL_S = 120  # a failed fetch retries soon instead of pinning the error for a full TTL
@@ -1042,7 +1042,7 @@ def build_usage(force: bool = False) -> dict:
 # Hermes loads this one). Readings come from three places, all event-driven (no timer, no poll loop):
 #   * the desktop half POSTs the rows it already shows to /alerts/evaluate after each status poll;
 #   * the agent half's ``post_llm_call`` hook (``on_post_llm_call``) starts one background worker that
-#     asks core for fresh usage (``agent.account_usage.fetch_account_usage``, at most once per 120 s per
+#     asks core for fresh usage (``agent.account_usage.fetch_account_usage(read_only=True)``, at most once per 120 s per
 #     provider) for single-account providers with an alert on, plus the Nous / Admin-spend fetchers
 #     above under their own TTLs;
 #   * ``/plan-usage`` runs the same worker before it answers.
@@ -1318,7 +1318,8 @@ def _usage_row(provider: str, key: str, name: str) -> Optional[dict]:
     try:
         from agent.account_usage import fetch_account_usage
 
-        snap = fetch_account_usage(provider)
+        # read_only: a background check must never refresh, rotate or mutate the account's credential.
+        snap = fetch_account_usage(provider, read_only=True)
     except Exception:
         logger.debug("plan-usage: usage fetch for %s failed", provider, exc_info=True)
         snap = None

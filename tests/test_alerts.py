@@ -855,6 +855,7 @@ def test_hook_worker_fetches_single_account_providers_with_alerts_on(api, push_c
     api.post_alerts({"key": "openai-codex:aaa111", "on": True, "value": 80})
     api.hook_worker()
     assert push_core["fetches"] == ["anthropic"]       # the two-account Codex pool is left to the desktop rows
+    assert push_core["fetch_kwargs"] == [{"read_only": True}]  # a background check never refreshes the account
     assert len(push_core["sent"]) == 1 and "Work 5h already at 91%" in push_core["sent"][0]["message"]
     api.hook_worker()                                   # within 120 s: no second fetch, no second alert
     assert push_core["fetches"] == ["anthropic"] and len(push_core["sent"]) == 1
@@ -1009,8 +1010,8 @@ def test_versions_and_manifest_agree():
     api_text = (ROOT / "dashboard" / "plugin_api.py").read_text("utf-8")
     yaml_text = (ROOT / "plugin.yaml").read_text("utf-8")
     manifest = json.loads((ROOT / "dashboard" / "manifest.json").read_text("utf-8"))
-    assert 'PLUGIN_VERSION = "0.6.0"' in api_text
-    assert "\nversion: 0.6.0\n" in yaml_text and manifest["version"] == "0.6.0"
+    assert 'PLUGIN_VERSION = "0.6.1"' in api_text
+    assert "\nversion: 0.6.1\n" in yaml_text and manifest["version"] == "0.6.1"
     assert 'requires_hermes: ">=1.0.7"' in yaml_text
     assert "provides_hooks: [post_llm_call]" in yaml_text
 

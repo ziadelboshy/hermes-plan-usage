@@ -227,7 +227,8 @@ def push_core(fake_module, tmp_path):
     says a record is live when its pid is in ``state["live_pids"]`` (core never deletes the file).
     ``state["result"]`` is what ``send_message_tool`` returns (dict, JSON-encoded like core),
     ``state["sent"]`` collects messages, ``state["on_send"]`` (callable(args)) runs before each send.
-    ``state["snapshots"][provider]`` is what ``fetch_account_usage`` returns; ``state["fetches"]`` logs calls.
+    ``state["snapshots"][provider]`` is what ``fetch_account_usage`` returns; ``state["fetches"]`` logs calls
+    (``state["fetch_kwargs"]`` their keyword arguments).
     ``state["profile"](name)`` switches the active profile home."""
     import json as _json
     import os as _os
@@ -237,7 +238,7 @@ def push_core(fake_module, tmp_path):
     state = {"root": root, "home": root, "sent": [], "result": {"success": True}, "raise": None,
              "record": {"pid": _os.getpid(), "platforms": {"push": {"state": "connected"}}},
              "profile_records": {}, "live_pids": {_os.getpid()}, "on_send": None,
-             "status_paths": [], "snapshots": {}, "fetches": []}
+             "status_paths": [], "snapshots": {}, "fetches": [], "fetch_kwargs": []}
 
     def profile(name):
         state["home"] = root if name == "default" else root / "profiles" / name
@@ -266,6 +267,7 @@ def push_core(fake_module, tmp_path):
 
     def fetch_account_usage(provider, **kw):
         state["fetches"].append(provider)
+        state["fetch_kwargs"].append(dict(kw))
         snap = state["snapshots"].get(provider)
         if isinstance(snap, Exception):
             raise snap
