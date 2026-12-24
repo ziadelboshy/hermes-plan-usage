@@ -92,7 +92,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "warn_near_limit": False,  # pop up a warning when the default account passes 90% (off: chips show it)
 }
 
-PLUGIN_VERSION = "0.6.2"
+PLUGIN_VERSION = "0.6.3"
 NOUS_TTL_S = 300
 API_TTL_S = 1800
 FAIL_TTL_S = 120  # a failed fetch retries soon instead of pinning the error for a full TTL

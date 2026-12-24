@@ -69,6 +69,12 @@ function fmtReset(iso) {
   return `resets in ${Math.round(h / 24)}d`
 }
 
+/** A credential pause Hermes set itself: when it may try the account again ('' = unknown or due now). */
+function fmtRetry(iso) {
+  const text = fmtReset(iso)
+  return text.startsWith('resets in ') ? text.replace('resets in ', '~') : ''
+}
+
 function fmtWhen(iso) {
   const t = iso ? Date.parse(iso) : NaN
   if (!Number.isFinite(t)) return ''
@@ -225,6 +231,27 @@ function limitedUntil(windows, slug) {
 }
 
 /**
+ * Core says 'limited' for a used-up quota and for its own credential cooldown (up to an hour after a
+ * failure, with `resets_at` = its retry time), and nothing on the wire tells them apart. Only a full
+ * account window proves a quota limit; any other limited row is `paused`. A proven limit shows its own
+ * window's reset, not a shorter cooldown's.
+ */
+function markPaused(row, slug) {
+  if (row.state !== 'limited') return row
+  if (!isLimited(row.windows, slug)) return { ...row, paused: true }
+  return { ...row, resets_at: limitedUntil(row.windows, slug) || row.resets_at }
+}
+
+/** One line for a limited row: a proven quota limit, or a pause by Hermes. */
+function limitText(acc) {
+  if (acc.paused) {
+    const retry = fmtRetry(acc.resets_at)
+    return `Paused by Hermes${retry ? ` · retry in ${retry}` : ''} (quota limit not confirmed)`
+  }
+  return `Limit reached${acc.resets_at ? ` · ${fmtReset(acc.resets_at)}` : ''}`
+}
+
+/**
  * Attach usage windows to the backend's pool rows. `model.options` lists a multi-entry pool as
  * `usage.accounts` in pool order (one row per account, several credentials of one Codex account
  * merged), each with the entry's label; a single-account provider carries `usage.windows`.
@@ -265,7 +292,7 @@ function joinUsage(section, options, slug) {
     if (used.size === usage.accounts.length) {
       for (const row of leftover) if (!row.dead && !row.api_key && row.state !== 'unavailable') row.duplicate = true
     }
-    return rows.map(r => guardClaudeRow(r, slug))
+    return rows.map(r => markPaused(guardClaudeRow(r, slug), slug))
   }
   const live = rows.filter(r => !r.dead && r.state !== 'unavailable')
   if (live.length === 1) {
@@ -280,7 +307,7 @@ function joinUsage(section, options, slug) {
       live[0].resets_at = limit.resets_at || null
     }
   }
-  return rows.map(r => guardClaudeRow(r, slug))
+  return rows.map(r => markPaused(guardClaudeRow(r, slug), slug))
 }
 
 /** Default (first live), the one Hermes is on now (first not limited), and the next fallback. */
@@ -293,6 +320,8 @@ function poolOrder(rows, strategy) {
     strategy: strategy || 'fill_first',
     default_name: def ? def.name : null,
     default_resets_at: def && def.state === 'limited' ? def.resets_at : null,
+    default_paused: !!(def && def.paused),
+    any_paused: live.some(r => r.paused),
     in_use_key: inUse ? inUse.key : null,
     in_use_name: inUse ? inUse.name : null,
     next_name: next ? next.name : null,
@@ -364,7 +393,7 @@ function accountChip(acc, family, slug) {
     const why = {
       unknown: acc.usage_error || 'no usage data from Hermes yet',
       unavailable: acc.login ? 'signed out or not verifiable — sign in to Claude Code again (claude auth login)' : 'signed out — sign in again with hermes auth add',
-      limited: `limit reached${acc.resets_at ? ` · ${fmtReset(acc.resets_at)}` : ''}`
+      limited: limitText(acc)
     }[acc.state] || acc.state
     return jsx(Chip, { key: acc.key, tone: acc.state === 'unavailable' || acc.state === 'limited' ? 'bad' : 'muted', text: `${acc.name} …`,
       tip: tipLines([`${acc.name} (${family})`, why, CHIP_HINT]) })
@@ -380,7 +409,7 @@ function accountChip(acc, family, slug) {
     `${acc.name} — ${family}`,
     ...ws.map(w => `${w.label}: ${winPct(w)} used${w.resets_at ? ` · ${fmtReset(w.resets_at)}` : ''}`),
     ws.some(w => w.suspect) ? SUSPECT_NOTE : null,
-    acc.state === 'limited' ? `Limit reached${acc.resets_at ? ` · ${fmtReset(acc.resets_at)}` : ''}` : null,
+    acc.state === 'limited' ? limitText(acc) : null,
     // A provider's own login is not a fallback pool: Hermes uses it only in chats on that provider.
     acc.login ? `Used by chats on the ${CLAUDE_CODE} provider` :
     acc.is_default && acc.in_use ? 'Default — Hermes is using this account' : acc.is_default ? 'Default — out for now, Hermes is using a fallback' : acc.in_use ? 'In use as fallback' : null,
@@ -527,17 +556,24 @@ function fallbackWarnings(views, { nearLimit = false } = {}) {
     const order = sec?.order
     if (!sec?.ok || !order || order.strategy !== 'fill_first') continue
     if (order.fallback_active) {
+      const retry = fmtRetry(order.default_resets_at)
       out.push({
         id: warnMark(`switched:${key}:${order.default_name}`, order.default_resets_at),
         kind: 'warning', persistent: true, title: `${family}: switched account`,
-        message: `${order.default_name} is out. Hermes moves to ${order.in_use_name}` +
+        message: order.default_paused
+          ? `Hermes paused ${order.default_name} for now and moves to ${order.in_use_name}.` +
+            (retry ? ` It can try ${order.default_name} again in ${retry}.` : '')
+          : `${order.default_name} is out. Hermes moves to ${order.in_use_name}` +
           (order.default_resets_at ? ` and goes back to ${order.default_name} when its limit ${fmtReset(order.default_resets_at)}.` : '.')
       })
       continue
     }
     if (order.all_out) {
       out.push({ id: warnMark(`allout:${key}`, order.default_resets_at), kind: 'error', persistent: true,
-        title: `${family}: every account is out`, message: `No ${family} account has usage left. Hermes can't use ${family} until a limit resets.` })
+        title: order.any_paused ? `${family}: no account available` : `${family}: every account is out`,
+        message: order.any_paused
+          ? `No ${family} account is available right now. Hermes paused at least one without a confirmed quota limit.`
+          : `No ${family} account has usage left. Hermes can't use ${family} until a limit resets.` })
       continue
     }
     if (!nearLimit) continue  // "almost out" pop-ups are opt-in; the chips already show it
@@ -1213,7 +1249,7 @@ function liveAccount(a, slug) {
   const acct = ws.filter(w => windowScope(w, slug) === 'account')
   const shown = acct.length ? acct : ws
   const meta = shown.length ? shown.map(w => `${w.short || shortLabel(w.label)} ${winPct(w)}`).join(' · ')
-    : a.state === 'limited' ? 'limit reached' : a.state === 'unavailable' ? 'signed out' : 'no usage data yet'
+    : a.state === 'limited' ? (a.paused ? 'paused by Hermes' : 'limit reached') : a.state === 'unavailable' ? 'signed out' : 'no usage data yet'
   return `${a.name}: ${meta}`
 }
 
@@ -1687,7 +1723,7 @@ function SettingsPage() {
 export const _test = {
   warnMark, alreadyWarned, fallbackWarnings, joinUsage, currentProfile, scoped, openSettings, shortLabel, nousWindows,
   nousChipModel, fixWindow, poolOrder, sectionView, windowScope, isLimited, fmtPct, fmtWhen, msToIso, anyLoading, pollMs,
-  rowsWaiting, guardClaudeWindow, guardClaudeRow, winPct, SUSPECT_NOTE, _claudeLast,
+  rowsWaiting, limitText, fmtRetry, guardClaudeWindow, guardClaudeRow, winPct, SUSPECT_NOTE, _claudeLast,
   ALERTS_KEY, ALERT_FIELD, PAIR_HINT, anyAlertOn, alertKindFor, nousAlertKind, validateAlertValue, alertModel, alertWindowLabel,
   alertSwitchAction, alertFieldAction,
   alertWindows, alertRows, evaluateAlerts, saveAlert, rearmAlert, REARM_TIP,

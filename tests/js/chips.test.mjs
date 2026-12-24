@@ -63,6 +63,7 @@ test('single account: a pool cooldown (row.limit) marks it limited with its rese
     { providers: [{ slug: 'anthropic', limit: { scope: 'account', resets_at: reset }, usage: { windows: [{ label: 'Current week', used_percent: 40 }] } }] }, 'anthropic')
   assert.equal(r.state, 'limited')
   assert.equal(r.resets_at, reset)
+  assert.equal(r.paused, true)  // week at 40%: not a quota limit
   // A Claude 100% is trusted after a climb (97 first), so the account reads limited.
   const opts = used => ({ providers: [{ slug: 'anthropic', usage: { windows: [{ label: 'Current session', used_percent: used, resets_at: reset }] } }] })
   t.joinUsage({ accounts: [row('a:climb', 'Main')] }, opts(97), 'anthropic')
@@ -157,4 +158,45 @@ test('poolOrder: default, in-use and next fallback skip limited and duplicate ro
   assert.equal(o.in_use_name, 'C')
   assert.equal(o.fallback_active, true)
   assert.equal(o.all_out, false)
+})
+
+// ── a credential cooldown is not a quota limit (plan-usage issue #2) ──
+
+const pool = [row('c:1', 'A', { is_default: true }), row('c:2', 'B')]
+const codexView = (...accounts) => t.sectionView({ codex: { ok: true, strategy: 'fill_first', accounts: pool } },
+  { providers: [{ slug: 'openai-codex', usage: { accounts } }] }, 'codex')
+const week = (used, ms) => ({ label: 'Weekly', used_percent: used, resets_at: iso(ms) })
+const ready = { label: 'B', state: 'ready', windows: [week(5, 5 * D)] }
+
+test('limited with no full window reads as paused by Hermes, never as a quota reset', () => {
+  for (const windows of [[], [week(40, 3 * D)]]) {
+    const v = codexView({ label: 'A', state: 'limited', windows, resets_at: iso(59 * 60_000) }, ready)
+    assert.equal(v.accounts[0].state, 'limited')  // Hermes does skip it
+    assert.equal(t.limitText(v.accounts[0]), 'Paused by Hermes · retry in ~59m (quota limit not confirmed)')
+    assert.equal(v.order.in_use_name, 'B')
+    const [w] = t.fallbackWarnings({ codex: v })
+    assert.equal(w.message, 'Hermes paused A for now and moves to B. It can try A again in ~59m.')
+  }
+})
+
+test('a full window is a confirmed limit and shows its own reset, not a shorter cooldown', () => {
+  const v = codexView({ label: 'A', state: 'limited', windows: [week(100, 3 * D)], resets_at: iso(59 * 60_000) }, ready)
+  assert.equal(v.accounts[0].paused, undefined)
+  assert.equal(t.limitText(v.accounts[0]), 'Limit reached · resets in 3d')
+  assert.match(t.fallbackWarnings({ codex: v })[0].message, /^A is out\. .* when its limit resets in 3d\.$/)
+})
+
+test('all accounts limited: "no usage left" only when every one is confirmed', () => {
+  const full = label => ({ label, state: 'limited', windows: [week(100, 3 * D)], resets_at: iso(3 * D) })
+  const [out] = t.fallbackWarnings({ codex: codexView(full('A'), full('B')) })
+  assert.match(out.message, /has usage left/)
+  const [mixed] = t.fallbackWarnings({ codex: codexView(full('A'), { label: 'B', state: 'limited', windows: [], resets_at: iso(H) }) })
+  assert.equal(mixed.title, 'ChatGPT / Codex: no account available')
+  assert.doesNotMatch(mixed.message, /usage left|resets/)
+})
+
+test('a pause with no retry time, or one already due, shows no countdown', () => {
+  for (const resets_at of [null, 'junk', iso(-H)]) {
+    assert.equal(t.limitText({ state: 'limited', paused: true, resets_at }), 'Paused by Hermes (quota limit not confirmed)')
+  }
 })

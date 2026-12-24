@@ -1026,8 +1026,8 @@ def test_versions_and_manifest_agree():
     api_text = (ROOT / "dashboard" / "plugin_api.py").read_text("utf-8")
     yaml_text = (ROOT / "plugin.yaml").read_text("utf-8")
     manifest = json.loads((ROOT / "dashboard" / "manifest.json").read_text("utf-8"))
-    assert 'PLUGIN_VERSION = "0.6.2"' in api_text
-    assert "\nversion: 0.6.2\n" in yaml_text and manifest["version"] == "0.6.2"
+    assert 'PLUGIN_VERSION = "0.6.3"' in api_text
+    assert "\nversion: 0.6.3\n" in yaml_text and manifest["version"] == "0.6.3"
     assert 'requires_hermes: ">=1.0.7"' in yaml_text
     assert "provides_hooks: [post_llm_call]" in yaml_text
 

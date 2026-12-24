@@ -82,7 +82,9 @@ Hermes stores them through its own credential route; the plugin reads them back 
 never shows them. A normal API key cannot read spend.
 
 **Warnings.** When the default account is out and Hermes is on a fallback, a notification says so
-and when the default comes back; when every account is out, another says that. Optional
+and when the default comes back; when every account is out, another says that. An account counts as
+out of quota only when one of its account-wide windows is at 100%. Any other account Hermes is
+skipping reads *Paused by Hermes*, with the time Hermes may retry it. Optional
 (Settings -> Plugins -> Plan Usage -> *Almost-out warnings*, off by default, since the chips already
 show it): when the default account reaches 90% of a limit, a notification names the account Hermes
 will move to, or says there is none. Each warning shows once per limit window, even though Hermes
@@ -295,6 +297,11 @@ ids, titles or error text.
   climb (for example 97% then 100%) still sends the 99% alert. The status bar keeps its last
   readings in memory, so right after a desktop reload an account that is truly at 100% shows
   **1%?** until the window resets; push alerts use the saved ledger and are not affected.
+- **A pause is not always a quota limit.** After a failed request Hermes can skip an account for up to
+  an hour, and it reports that the same way as a used-up quota. Plan Usage says *Limit reached* only
+  when a window is at 100%; otherwise it says *Paused by Hermes · retry in ~59m (quota limit not
+  confirmed)*. If the provider did report a limit but no usage figures are loaded, it still says
+  "not confirmed".
 - Push alerts see use outside Hermes (claude.ai, the Claude Code CLI) only at the next reading.
   Admin-key spend lags a few hours. Pooled accounts alert only while the desktop status bar polls, and
   desktop-triggered alerts send only for the profile the gateway was launched with.
