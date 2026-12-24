@@ -14,7 +14,7 @@
  * No secret ever reaches the renderer.
  */
 import {
-  Button, Codicon, Input, ListRow, PALETTE_AREA, SETTINGS_PLUGINS_AREA, STATUSBAR_AREAS, StatusDot, Switch,
+  Button, Codicon, Input, ListRow, PALETTE_AREA, Popover, PopoverContent, PopoverTrigger, SETTINGS_PLUGINS_AREA, STATUSBAR_AREAS, StatusDot, Switch,
   Tip, ToggleRow, cn, haptic, host, pluginSettingsHref, queryClient, useQuery,
 } from '@hermes/plugin-sdk'
 import { Fragment, jsx, jsxs } from 'react/jsx-runtime'
@@ -24,6 +24,7 @@ const ID = 'plan-usage'
 const STATUS_KEY = ['plan-usage-status']
 const USAGE_KEY = ['plan-usage-model-options']
 const CONFIG_KEY = ['plan-usage-config']
+const CHAT_KEY = ['plan-usage-chat']
 const CLICK_REFRESH_MS = 30_000
 const CLAUDE_CODE = 'claude-subscription-directsdk-experimental'
 const FAMILY = { claude: 'Claude', codex: 'ChatGPT / Codex', claude_code: 'Claude Code' }
@@ -35,8 +36,8 @@ let _storage = null
 let _lastClick = 0
 
 // ── active profile (query-cache scope) ────────────────────────────────────────
-// Desktop routes ctx.rest / host.request to the active profile, and model.options (usage windows,
-// pool order) differ per profile. Keying the caches by profile keeps one profile's answer from being
+// Desktop routes ctx.rest to the focused chat's profile but host.request to the window's own socket, so
+// every request names the profile (fetchOptions). Usage windows and pool order differ per profile. Keying the caches by profile keeps one profile's answer from being
 // shown under another after a switch. Settings themselves are one file for all profiles (backend).
 const NO_PROFILE = { get: () => '', listen: () => () => {} }
 
@@ -49,6 +50,19 @@ const subscribeProfile = cb => profileAtom().listen(cb)
 const currentProfile = () => String(profileAtom().get() || '')
 const useProfile = () => useSyncExternalStore(subscribeProfile, currentProfile)
 const scoped = (key, profile) => [...key, profile]
+
+/** Host requests go out on this window's connection; ctx.rest follows the focused chat to another one. */
+function onOwnConnection() {
+  const read = name => { try { return host.state?.[name]?.get?.() } catch { return null } }
+  const owner = read('focusedSessionOwner')?.connectionId, own = read('connectionId')
+  return !owner || !own || owner === own
+}
+
+/** model.options for the profile /status answers for: another profile's figures must never sit under its names. */
+async function fetchOptions(profile = currentProfile()) {
+  if (!onOwnConnection()) throw new Error('the open chat is on another Hermes connection')
+  return host.request('model.options', profile ? { profile } : {})
+}
 
 function openSettings(e) {
   e?.preventDefault?.()
@@ -65,7 +79,8 @@ function fmtReset(iso) {
   const m = Math.round(ms / 60000)
   if (m < 60) return `resets in ${m}m`
   const h = Math.floor(m / 60)
-  if (h < 48) return `resets in ${h}h ${m % 60}m`
+  if (h < 24) return `resets in ${h}h ${m % 60}m`
+  if (h < 48) return `resets in 1d ${h - 24}h`
   return `resets in ${Math.round(h / 24)}d`
 }
 
@@ -96,12 +111,20 @@ function fmtPct(used) {
   return `${Math.floor(bp / 100)}%`
 }
 
-/** A window's percent for display: a guarded Claude 100 (see guardClaudeWindow) reads "1%?". */
-function winPct(w) {
-  return w?.suspect ? '1%?' : fmtPct(w?.used_percent)
+/** A window's percent for display, used or remaining: a guarded Claude 100 (see guardClaudeWindow) reads
+ *  "1%?" used. Display only: tones, warnings and alerts always work on the used figure. */
+function winPct(w, mode = 'used') {
+  if (mode !== 'remaining') return w?.suspect ? '1%?' : fmtPct(w?.used_percent)
+  if (w?.suspect) return '99%?'
+  const used = Number(w?.used_percent)
+  return Number.isFinite(used) ? fmtPct(100 - Math.max(0, used)) : '—'
 }
 
-const SUSPECT_NOTE = 'Hermes reports 100%; most likely 1% (Hermes bug NousResearch/hermes-agent#145660)'
+const numbersMode = data => (data?.numbers === 'remaining' ? 'remaining' : 'used')
+/** "remaining" is always written out: a bare "wk 10%" would read as used. */
+const modeTail = mode => (mode === 'remaining' ? ' remaining' : '')
+
+const SUSPECT_NOTE = 'Hermes reports 100% used; most likely 1% (Hermes bug NousResearch/hermes-agent#145660)'
 
 /** Epoch ms -> ISO, or null for a value Date cannot represent (toISOString would throw). */
 function msToIso(ms) {
@@ -129,7 +152,21 @@ function shortLabel(label) {
 // whose reset is more than 5h away cannot be a 5-hour window, so it is renamed Monthly (reset over a
 // week away) or Weekly. Once a reset over a week away is seen for an account, that reset time keeps
 // the name Monthly in its last week and last 5 hours too, so the label (and warning ids) never flip.
-const _monthlyResets = new Map()  // `${accountKey}|${label}` -> reset ms
+const _monthlyResets = new Map()  // `${accountKey}|${label}` -> reset ms; kept in plugin storage across restarts
+const MONTHLY_KEY = 'monthly.v1'
+
+function rememberMonthly(mem, t) {
+  const prev = _monthlyResets.get(mem)
+  _monthlyResets.set(mem, t)
+  if (Number.isFinite(prev) && Math.abs(prev - t) < SAME_WINDOW_MS) return  // the reset drifts by seconds
+  try { _storage?.set(MONTHLY_KEY, [..._monthlyResets].filter(([, ms]) => ms > Date.now()).slice(-50)) } catch { /* storage unavailable */ }
+}
+
+function loadMonthly() {
+  try {
+    for (const e of _storage?.get(MONTHLY_KEY, []) || []) if (Array.isArray(e) && Number.isFinite(e[1])) _monthlyResets.set(String(e[0]), e[1])
+  } catch { /* storage unavailable */ }
+}
 
 function fixWindow(w, accountKey = '') {
   const low = String(w.label || '').toLowerCase()
@@ -140,14 +177,14 @@ function fixWindow(w, accountKey = '') {
     const seen = _monthlyResets.get(mem)
     let label = null
     if (secs > 7 * 86400 + 3600) {
-      _monthlyResets.set(mem, t)
+      rememberMonthly(mem, t)
       label = 'Monthly'
     } else if (Number.isFinite(seen) && Math.abs(seen - t) < SAME_WINDOW_MS) {
       label = 'Monthly'
     } else if (secs > 5 * 3600 + 600) {
       label = 'Weekly'
     }
-    if (label) return { ...w, label, short: shortLabel(label) }
+    if (label) return { ...w, label, short: shortLabel(label), guessed: label === 'Weekly' }
   }
   return w.short ? w : { ...w, short: shortLabel(w.label) }
 }
@@ -387,7 +424,27 @@ function tipLines(lines) {
   })
 }
 
-function accountChip(acc, family, slug) {
+const WINDOW_MS = { '5h': 5 * 3_600_000, day: 86_400_000, wk: 7 * 86_400_000, mo: 30 * 86_400_000 }
+const PACE_MIN_ELAPSED = 0.15  // earlier than this a single message swings the estimate
+
+/** Pure: will this window last until its reset at the average pace since it started? Compares the share used
+ *  with the share of time passed. -> { kind: 'spare' | 'even' | 'out', elapsed (0-100), text }, or null when
+ *  there is nothing sound to say (no reset time, unknown length, too early, used up, a doubtful reading). */
+function pace(w, now = Date.now()) {
+  const length = WINDOW_MS[w?.short || shortLabel(w?.label)], left = Date.parse(w?.resets_at || '') - now
+  const used = w?.used_percent === null ? NaN : Number(w?.used_percent)
+  if (!length || w.suspect || w.guessed || !Number.isFinite(used) || used >= 100 || !(left > 0) || left > length) return null
+  const gone = length - left, elapsed = gone / length
+  if (elapsed < PACE_MIN_ELAPSED) return null
+  const atReset = Math.max(0, used) / elapsed, mark = elapsed * 100
+  if (atReset < 95) return { kind: 'spare', elapsed: mark, text: `~${Math.round(100 - atReset)}% spare at reset` }
+  if (atReset <= 102) return { kind: 'even', elapsed: mark, text: 'Just enough until reset' }
+  const min = Math.max(1, Math.round((100 - used) * gone / used / 60_000)), h = Math.round(min / 60)
+  return { kind: 'out', elapsed: mark, text: `Runs out in ~${min < 60 ? `${min}m` : h < 48 ? `${h}h` : `${Math.round(h / 24)}d`}` }
+}
+
+/** Pure: one account's chip: tone, text and tooltip lines. */
+function accountModel(acc, family, slug, mode = 'used', hint = CHIP_HINT) {
   const ws = (acc.windows || []).map(w => fixWindow(w, acc.key))
   if (!ws.length) {
     const why = {
@@ -395,8 +452,8 @@ function accountChip(acc, family, slug) {
       unavailable: acc.login ? 'signed out or not verifiable — sign in to Claude Code again (claude auth login)' : 'signed out — sign in again with hermes auth add',
       limited: limitText(acc)
     }[acc.state] || acc.state
-    return jsx(Chip, { key: acc.key, tone: acc.state === 'unavailable' || acc.state === 'limited' ? 'bad' : 'muted', text: `${acc.name} …`,
-      tip: tipLines([`${acc.name} (${family})`, why, CHIP_HINT]) })
+    return { tone: acc.state === 'unavailable' || acc.state === 'limited' ? 'bad' : 'muted', text: `${acc.name} …`,
+      lines: [`${acc.name} (${family})`, why, hint] }
   }
   // Chip text: the windows that stop the whole account ("5h · wk"). Per-model caps (Opus week, Sonnet
   // week, ...) would all read "wk", so they stay in the tooltip and only colour the dot amber when full.
@@ -404,19 +461,24 @@ function accountChip(acc, family, slug) {
   const inText = acct.length ? acct : ws
   const maxUsed = Math.max(...inText.map(w => Number(w.used_percent) || 0))
   const modelFull = ws.some(w => windowScope(w, slug) !== 'account' && Number(w.used_percent) >= 100)
-  const text = `${acc.name} ${inText.map(w => `${w.short || shortLabel(w.label)} ${winPct(w)}`).join(' · ')}`
+  const text = `${acc.name} ${inText.map(w => `${w.short || shortLabel(w.label)} ${winPct(w, mode)}`).join(' · ')}${modeTail(mode)}`
   const lines = [
     `${acc.name} — ${family}`,
-    ...ws.map(w => `${w.label}: ${winPct(w)} used${w.resets_at ? ` · ${fmtReset(w.resets_at)}` : ''}`),
+    ...ws.map(w => [`${w.label}: ${winPct(w, mode)} ${mode}`, fmtReset(w.resets_at), pace(w)?.text].filter(Boolean).join(' · ')),
     ws.some(w => w.suspect) ? SUSPECT_NOTE : null,
     acc.state === 'limited' ? limitText(acc) : null,
     // A provider's own login is not a fallback pool: Hermes uses it only in chats on that provider.
     acc.login ? `Used by chats on the ${CLAUDE_CODE} provider` :
     acc.is_default && acc.in_use ? 'Default — Hermes is using this account' : acc.is_default ? 'Default — out for now, Hermes is using a fallback' : acc.in_use ? 'In use as fallback' : null,
-    CHIP_HINT
+    hint
   ]
   let tone = acc.state === 'limited' ? 'bad' : toneForUsed(maxUsed)
   if (tone === 'good' && modelFull) tone = 'warn'
+  return { tone, text, lines: lines.filter(Boolean) }
+}
+
+function accountChip(acc, family, slug, mode) {
+  const { tone, text, lines } = accountModel(acc, family, slug, mode)
   return jsx(Chip, { key: acc.key, tone, text, tip: tipLines(lines) })
 }
 
@@ -457,7 +519,7 @@ function nousWindows(options, n = null) {
  * - Credit plan (older subscriptions, top-up only, Free): the dollar balance, warn under $1.
  * - Never signed in to Nous (API-key or non-Nous user): no chip (null).
  */
-function nousChipModel(n, options) {
+function nousChipModel(n, options, mode = 'used') {
   if (!n || n.loading) return { tone: 'muted', text: 'Nous …', lines: ['Nous Portal', 'loading…'] }
   if (!n.ok && n.signed_out) return null
   if (!n.ok) return { tone: 'bad', text: 'Nous !', lines: ['Nous Portal', n.error || 'unavailable'] }
@@ -479,11 +541,11 @@ function nousChipModel(n, options) {
     // Hermes is stopped: a limit that stops every model is used up (or included usage is paused) and
     // nothing can pay past it (keep-going off, or no top-up), or paid access itself is paused.
     if (((allUsed >= 100 || paused) && creditsPay === false) || n.depleted) tone = 'bad'
-    const gauges = ws.map(w => `${w.short} ${fmtPct(w.used_percent)}`).join(' · ')
-    const text = `Nous${gauges ? ` ${gauges}` : ''}${topup ? ` · ${money(topup)}` : ''}`
+    const gauges = ws.map(w => `${w.short} ${winPct(w, mode)}`).join(' · ')
+    const text = `Nous${gauges ? ` ${gauges}${modeTail(mode)}` : ''}${topup ? ` · ${money(topup)}` : ''}`
     const lines = [
       `Nous Portal${plan ? ` (${plan})` : ''} · included usage`,
-      ...ws.map(w => `${w.label}: ${fmtPct(w.used_percent)} used${w.resets_at ? ` · ${fmtReset(w.resets_at)}` : w.reset_text ? ` · ${w.reset_text}` : ''}`),
+      ...ws.map(w => `${w.label}: ${winPct(w, mode)} ${mode}${w.resets_at ? ` · ${fmtReset(w.resets_at)}` : w.reset_text ? ` · ${w.reset_text}` : ''}`),
       ...tail
     ]
     return { tone, text, lines }
@@ -492,8 +554,8 @@ function nousChipModel(n, options) {
   return { tone, text: `Nous ${money(n.total_usd)}`, lines: [`Nous Portal${plan ? ` (${plan})` : ''} · credits`, ...tail] }
 }
 
-function nousChip(n, options) {
-  const model = nousChipModel(n, options)
+function nousChip(n, options, mode) {
+  const model = nousChipModel(n, options, mode)
   if (!model) return null
   const { tone, text, lines } = model
   const ready = n && !n.loading && n.ok
@@ -865,6 +927,263 @@ function usePushAlertEvaluate(profile, views, data, options, statusUpdatedAt, us
 
 let _usageRetries = 0
 
+// ── compact layouts (1.0.0): one chip per provider, or one for the open chat ──
+// Hermes does not tell a plugin which pool account a chat is on. With the default fill_first strategy every
+// message starts from the first usable account in pool order, so that account is shown; with any other
+// strategy the chip names the provider only and claims no account.
+
+const LAYOUTS = ['all', 'provider', 'chat']
+const COMPACT_HINT = 'Click for all accounts · right-click for settings'
+const shortFamily = key => FAMILY[key].split(' /')[0]
+const isShown = a => a.enabled && !a.duplicate && !a.api_key
+
+/** Pure: the provider an unsent chat will use, from its model name. Null when several serve it: Desktop does
+ *  not tell a plugin which one was picked, and the default provider would often be the wrong account. */
+function providerForModel(options, model) {
+  if (!model) return options?.provider || null
+  const hits = (options?.providers || []).filter(p => (p?.models || []).includes(model))
+  return hits.length === 1 ? hits[0].slug : null
+}
+
+/** Pure: the focused chat's provider. An existing chat waits for its own answer: guessing from the model
+ *  while it loads could show the previous chat's account. Only a chat with no session yet is matched by model. */
+function chatRoute({ sessionId = '', storedId = '', answer = null, heard = null, failed = false, options = null, model = '' } = {}) {
+  const named = slug => ({ slug, name: providerRow(options, slug)?.name || slug })
+  if (sessionId) {
+    if (heard && (heard.picked || !answer?.provider || heard.at >= (answer.at || 0))) return named(heard.provider)
+    if (answer?.provider) return named(answer.provider)
+    return failed ? { unknown: true } : { loading: true }
+  }
+  // A saved chat that is still opening (or failed to) has no live id, and the model shown is the last chat's.
+  if (storedId || !options) return { loading: true }
+  const slug = providerForModel(options, model)
+  return slug ? named(slug) : { unknown: true, draft: true }
+}
+
+/** Pure: one provider's compact chip. */
+function providerChipModel(view, key, mode) {
+  const short = shortFamily(key)
+  if (!view.ok) return { tone: 'bad', text: `${short} !`, lines: [FAMILY[key], view.error] }
+  const live = view.accounts.filter(a => !a.dead && !a.duplicate)
+  if (!live.length) return { tone: 'muted', text: `${short} · no account`, lines: [FAMILY[key], 'No signed-in account in Hermes', COMPACT_HINT] }
+  const order = view.order
+  if (live.length > 1 && order.strategy !== 'fill_first') {
+    return { tone: order.all_out ? 'bad' : 'muted', text: `${short} · ${live.length} accounts`,
+      lines: [FAMILY[key], `Hermes spreads work across these accounts (${order.strategy}), so no single one is current`, COMPACT_HINT] }
+  }
+  if (live.length > 1 && order.all_out) {
+    return { tone: 'bad', text: `${short} · ${order.any_paused ? 'none available' : 'all out'}`,
+      lines: [FAMILY[key], ...live.filter(a => !a.api_key).map(a => `${a.name}: ${limitText(a)}`), COMPACT_HINT] }
+  }
+  const acc = live.find(a => a.in_use) || live[0]
+  if (acc.api_key) return { tone: 'muted', text: `${acc.name} · API key`, lines: [`${acc.name} — ${FAMILY[key]}`, 'An API key has no plan limits', COMPACT_HINT] }
+  return accountModel(acc, FAMILY[key], SLUG[key], mode, COMPACT_HINT)
+}
+
+/** Pure: the open chat's chip. */
+function chatChipModel(route, { views = {}, data = null, options = null, mode = 'used' } = {}) {
+  if (route.loading) return { tone: 'muted', text: 'Plan …', lines: ['Checking which provider this chat uses', COMPACT_HINT] }
+  if (route.unknown) return { tone: 'muted', text: 'Plan usage', lines: [route.draft ? 'Several providers offer this model. The account shows once the chat starts.' : 'Hermes did not say which provider this chat uses', COMPACT_HINT] }
+  const key = POOL_SECTIONS.find(k => SLUG[k] === route.slug)
+  const off = title => ({ tone: 'muted', text: `${title} · hidden`, lines: [title, 'Switched off in Plan Usage settings', COMPACT_HINT] })
+  if (key) return views[key] ? providerChipModel(views[key], key, mode) : off(shortFamily(key))
+  if (route.slug === 'nous') {
+    if (!data?.nous) return off('Nous')
+    const m = nousChipModel(data.nous, options, mode)
+    return m ? { ...m, lines: [...m.lines, COMPACT_HINT] } : { tone: 'muted', text: 'Nous · no plan data', lines: ['Nous Portal', 'Not signed in', COMPACT_HINT] }
+  }
+  return { tone: 'muted', text: `${route.name} · no plan limits`, lines: [route.name, 'Plan Usage has no plan limits for this provider', COMPACT_HINT] }
+}
+
+/** Pure: what one account row says under its name. */
+function accountStateText(a, single) {
+  if (a.dead || a.state === 'unavailable') return 'Signed out'
+  if (a.state === 'limited') return limitText(a)
+  if (single && a.in_use) return a.is_default || a.login ? 'In use' : 'In use as fallback'
+  return single && a.is_default ? 'Default' : ''
+}
+
+/** Pure: the popover's groups, accounts in Hermes's fallback order. */
+function panelModel(views, mode) {
+  const out = []
+  for (const key of POOL_SECTIONS) {
+    const v = views[key]
+    if (!v) continue
+    if (!v.ok) { out.push({ key, title: FAMILY[key], error: v.error || 'unavailable', rows: [] }); continue }
+    const shown = v.accounts.filter(isShown)
+    if (!shown.length) continue
+    const movable = v.accounts.filter(a => !a.dead && !a.duplicate && !a.login)
+    const single = v.order.strategy === 'fill_first' || movable.length < 2
+    out.push({ key, title: FAMILY[key], error: null, note: single ? null : `Hermes spreads work across these accounts (${v.order.strategy})`,
+      rows: shown.map(a => {
+        const ws = (a.windows || []).map(w => fixWindow(w, a.key))
+        const acct = ws.filter(w => windowScope(w, SLUG[key]) === 'account')
+        const main = acct.length ? acct : ws
+        const fill = w => Math.max(0, Math.min(100, Number(w.used_percent) || 0))
+        return {
+          key: a.key, name: a.name, in_use: single && !!a.in_use && a.state !== 'limited' && a.state !== 'unavailable',
+          state: accountStateText(a, single),
+          star: single && movable.length > 1 && !a.login && !a.dead ? (a.is_default ? 'on' : 'off') : null,
+          empty: !ws.length && a.state === 'unknown' ? (a.usage_error || 'No usage data yet') : null,
+          windows: main.map(w => ({ pace: pace(w), label: w.label, short: w.short || shortLabel(w.label), pct: winPct(w, mode), reset: fmtReset(w.resets_at),
+            width: mode === 'remaining' ? 100 - fill(w) : fill(w), tone: toneForUsed(fill(w)) })),
+          extra: [...ws.filter(w => !main.includes(w)).map(w => `${w.label} ${winPct(w, mode)} ${mode}`), ...(ws.some(w => w.suspect) ? ['? = most likely 1% used (Hermes bug)'] : [])],
+        }
+      }) })
+  }
+  return out
+}
+
+/** The star (Settings page and popover): move an account to the top of Hermes's pool. -> {ok, message} */
+async function setDefaultAccount(acc, name, family) {
+  let kind = 'success', message, ok = false
+  try {
+    const res = await _rest('/default', { method: 'POST', body: { key: acc.key } })
+    await queryClient.invalidateQueries({ queryKey: CONFIG_KEY })
+    await queryClient.invalidateQueries({ queryKey: STATUS_KEY })
+    queryClient.invalidateQueries({ queryKey: USAGE_KEY })  // same-label accounts are matched by order
+    ok = !!res?.ok
+    // ok:false with a note = Hermes kept another account first (its own ordering rules).
+    kind = ok ? (res.note ? 'warning' : 'success') : res?.note ? 'warning' : 'error'
+    message = ok ? res.note || `${name} is now the default ${family} account` : res?.note || res?.error || 'Could not set default'
+  } catch (e) {
+    kind = 'error'
+    message = `${e?.message || e}`
+  }
+  return { ok, kind, message }
+}
+
+/** Where even use would stand now, on the same scale as the bar beside it. */
+const paceMark = (p, mode) => Math.round(mode === 'remaining' ? 100 - p.elapsed : p.elapsed)
+
+const SWITCH_NOTE = 'Open chats move to it on their next message. That message may use more quota if the provider has to read the whole chat again.'
+
+function AccountsPanel({ views, mode, updatedAt, onClose }) {
+  const [busy, setBusy] = useState(null)
+  const [note, setNote] = useState(null)
+  const groups = panelModel(views, mode)
+  async function star(row, title) {
+    setBusy(row.key)
+    const res = await setDefaultAccount(row, row.name, title)
+    setNote(res.ok ? `${res.message}. ${SWITCH_NOTE}` : res.message)
+    setBusy(null)
+  }
+  // One button for both states, never `disabled`: replacing or disabling it would drop keyboard focus.
+  const starEl = (row, title) => {
+    if (!row.star) return jsx('span', { className: 'pu-pop-star' })
+    const on = row.star === 'on'
+    return jsx('button', { type: 'button', className: cn('pu-pop-star', on && 'pu-pop-star-on'), 'aria-pressed': on, 'aria-disabled': on || busy !== null,
+      title: on ? 'Default account' : 'Use this account first', 'aria-label': on ? `${row.name} is the default` : `Make ${row.name} the default`,
+      onClick: () => { if (!on && busy === null) star(row, title) }, children: jsx(Codicon, { name: on ? 'star-full' : 'star-empty' }) })
+  }
+  return jsxs('div', { className: 'pu-pop-body', children: [
+    jsxs('div', { className: 'pu-pop-head', children: [
+      jsxs('div', { children: [jsx('b', { children: 'Plan usage' }), jsx('span', { className: 'pu-pop-sub', children: ` % ${mode}${updatedAt ? ` · updated ${fmtWhen(updatedAt)}` : ''}` })] }),
+      jsx('button', { type: 'button', className: 'pu-pop-act', title: 'Refresh (at most every 30 seconds)', 'aria-label': 'Refresh', onClick: refreshNow, children: jsx(Codicon, { name: 'refresh' }) }),
+      jsx('button', { type: 'button', className: 'pu-pop-act', title: 'Settings', 'aria-label': 'Plan Usage settings', onClick: e => { onClose?.(); openSettings(e) }, children: jsx(Codicon, { name: 'settings-gear' }) }),
+    ] }),
+    jsx('div', { className: 'pu-pop-list', children: groups.length ? groups.map(g => jsxs('section', { 'aria-label': g.title, children: [
+      jsx('div', { className: 'pu-pop-group', children: g.title }),
+      g.error ? jsx('div', { className: 'pu-pop-sub', children: g.error }) : null,
+      g.note ? jsx('div', { className: 'pu-pop-sub', children: g.note }) : null,
+      ...g.rows.map(r => jsxs('div', { className: cn('pu-pop-row', !g.rows.some(x => x.star) && 'pu-pop-nostar', r.in_use && 'pu-pop-use'), children: [
+        g.rows.some(x => x.star) ? starEl(r, g.title) : null,
+        jsxs('div', { className: 'pu-pop-who', children: [
+          jsx('div', { className: 'pu-pop-name', title: r.name, children: r.name }),
+          r.state ? jsx('div', { className: 'pu-pop-sub', children: r.state }) : null,
+          ...r.extra.map((x, i) => jsx('div', { className: 'pu-pop-sub', children: x }, i)),
+        ] }),
+        r.empty ? jsx('div', { className: 'pu-pop-sub', children: r.empty }) : jsx('div', { className: 'pu-pop-wins', children: r.windows.map(w => jsxs('div', { className: 'pu-pop-win',
+          title: `${w.label}: ${w.pct} ${mode}${w.pace ? `. The line marks even use: ${paceMark(w.pace, mode)}% ${mode} by now` : ''}`, children: [
+          jsxs('div', { children: [w.short, ' ', jsx('b', { children: w.pct })] }),
+          jsx('div', { className: 'pu-pop-bar', children: jsx('i', { className: w.tone === 'bad' ? 'pu-pop-bad' : w.tone === 'warn' ? 'pu-pop-warn' : 'pu-pop-good', style: { width: `${w.width}%` } }) }),
+          w.pace ? jsx('div', { className: 'pu-pop-mark', 'aria-hidden': 'true', style: { left: `${paceMark(w.pace, mode)}%` } }) : null,
+          jsx('div', { className: 'pu-pop-sub', children: w.reset }),
+          w.pace ? jsx('div', { className: cn('pu-pop-sub', w.pace.kind === 'out' && 'pu-pop-late'), children: w.pace.text.replace(/ (at|until) reset$/, '') }) : null,  // the reset time is the line above
+        ] }, w.label)) }),
+      ] }, r.key)),
+    ] }, g.key)) : jsx('div', { className: 'pu-pop-sub', children: 'No plan accounts to show. Add one with hermes auth add, or switch one on in Settings.' }) }),
+    note ? jsx('div', { className: 'pu-pop-note', role: 'status', children: note }) : null,
+  ] })
+}
+
+/** A compact chip: click opens every account, right-click opens Settings. */
+function PanelChip({ model, panel }) {
+  const [open, setOpen] = useState(false)
+  return jsxs(Popover, { open, onOpenChange: setOpen, children: [
+    jsx(Tip, { label: tipLines(model.lines), disabled: open, children: jsx(PopoverTrigger, { asChild: true, children: jsxs('button', {
+      type: 'button', className: CHIP, onContextMenu: openSettings, 'aria-label': `${model.text}. Show all accounts`,
+      children: [jsx(StatusDot, { tone: model.tone }), jsx('span', { children: model.text })] }) }) }),
+    jsx(PopoverContent, { side: 'top', align: 'end', className: 'pu-pop', 'aria-label': 'Plan usage accounts', children: jsx(AccountsPanel, { ...panel, onClose: () => setOpen(false) }) }),
+  ] })
+}
+
+const hostHook = name => {
+  const atom = () => { const a = host.state?.[name]; return a && typeof a.get === 'function' && typeof a.listen === 'function' ? a : NO_PROFILE }
+  const listen = cb => atom().listen(cb), read = () => String(atom().get() ?? '')
+  return () => useSyncExternalStore(listen, read)
+}
+const useFocusedSession = hostHook('focusedSessionId')
+const useFocusedStored = hostHook('focusedStoredSessionId')
+const useChatModel = hostHook('model')
+const useBusy = hostHook('busy')
+
+// What the gateway announced about each chat's provider. Asking alone is not enough: right after a model pick
+// session.info still answers from the chat's old agent, which is only rebuilt when the next turn runs.
+let _hearing = false       // only the Current chat layout listens
+const _heard = new Map()  // session id -> { provider, at, picked, profile, connection }
+const _heardListeners = new Set()
+
+/** One gateway event (session.updated, session.info, message.complete). A committed pick wins until a turn has
+ *  finished on it; from then on the newest of announcement and answer counts. */
+function hearChat(event, now = Date.now()) {
+  const p = event?.payload || {}, id = String(event?.session_id || p.session_id || ''), prev = _heard.get(id)
+  if (!id) return
+  let next = null
+  if (event.type === 'message.complete') next = prev?.picked ? { ...prev, picked: false, at: now } : null
+  else if (typeof p.provider === 'string' && p.provider) {
+    if (event.type === 'session.updated') next = p.operation === 'model' ? { provider: p.provider, at: now, picked: true } : null
+    else if (event.type === 'session.info' && !prev?.picked) next = { provider: p.provider, at: now, picked: false }
+  }
+  if (!next) return
+  _heard.delete(id)
+  _heard.set(id, { ...next, profile: event.profile || prev?.profile || '', connection: event.connectionId || prev?.connection || '' })
+  if (_heard.size > 200) _heard.delete(_heard.keys().next().value)
+  for (const cb of _heardListeners) cb()
+}
+
+/** The announcement for this chat, unless it names another profile or connection: ids are only unique within one. */
+function heardFor(id, profile = '', connection = '') {
+  const r = _heard.get(id)
+  if (!r || (r.profile && profile && r.profile !== profile) || (r.connection && connection && r.connection !== connection)) return null
+  return r
+}
+
+const listenHeard = cb => { _heardListeners.add(cb); return () => _heardListeners.delete(cb) }
+const CHAT_EVENTS = ['session.updated', 'session.info', 'message.complete']
+
+/** The focused chat's provider: announced by the gateway, and asked for when the chat, its model or its turn changes. */
+function useChatRoute(on, profile, options, pollSeconds) {
+  const sessionId = useFocusedSession(), model = useChatModel(), busy = useBusy()
+  const storedId = useFocusedStored()
+  const heard = useSyncExternalStore(listenHeard, () => heardFor(sessionId, profile, String(host.state?.focusedSessionOwner?.get?.()?.connectionId || '')))
+  useEffect(() => { _hearing = on; if (!on) _heard.clear(); return () => { _hearing = false } }, [on])
+  const { data: answer, error } = useQuery({
+    queryKey: [...CHAT_KEY, profile, sessionId, model],
+    queryFn: async () => {
+      const at = Date.now()  // when it was asked: an announcement made meanwhile is newer
+      if (!onOwnConnection()) throw new Error('the open chat is on another Hermes connection')
+      const r = await host.request('session.info', { session_id: sessionId })
+      const provider = typeof r?.provider === 'string' && r.provider !== 'auto' ? r.provider : ''
+      return { at, provider }
+    },
+    enabled: on && !!sessionId, retry: false, refetchInterval: pollSeconds * 1000, refetchOnWindowFocus: false, staleTime: 20_000
+  })
+  // A finished turn may have moved the chat to a fallback provider.
+  useEffect(() => { if (on && sessionId && busy === 'false') queryClient.invalidateQueries({ queryKey: [...CHAT_KEY, profile, sessionId] }) }, [busy])
+  return chatRoute({ sessionId, storedId, answer, heard, failed: !!error || (!!answer && !answer.provider), options, model })
+}
+
 function StatusGroup() {
   const profile = useProfile()
   const { data, error, dataUpdatedAt: statusUpdatedAt } = useQuery({ queryKey: scoped(STATUS_KEY, profile), queryFn: () => _rest('/status'), refetchInterval: pollMs, staleTime: 20_000 })
@@ -873,7 +1192,7 @@ function StatusGroup() {
   const [waiting, setWaiting] = useState(false)
   const { data: options, isFetched, error: usageError, dataUpdatedAt } = useQuery({
     queryKey: scoped(USAGE_KEY, profile),
-    queryFn: () => host.request('model.options', {}),
+    queryFn: () => fetchOptions(profile),
     enabled: wantsUsage,
     // At most USAGE_RETRIES quick re-asks while rows lack windows, then back to the normal poll.
     refetchInterval: waiting && _usageRetries < USAGE_RETRIES ? USAGE_RETRY_MS : pollSeconds * 1000,
@@ -888,6 +1207,9 @@ function StatusGroup() {
   }, [nowWaiting, dataUpdatedAt])
   useFallbackWarnings(views, !!data && isFetched, data, options)
   usePushAlertEvaluate(profile, views, data, options, statusUpdatedAt, dataUpdatedAt)
+  const layout = LAYOUTS.includes(data?.layout) ? data.layout : 'all'
+  const mode = numbersMode(data)
+  const route = useChatRoute(layout === 'chat', profile, options, pollSeconds)
   if (error && !data) {
     return jsx(Chip, { tone: 'muted', text: 'Plan usage off', tip: tipLines(['Plan Usage backend not reachable',
       'Enable it with: hermes plugins enable plan-usage, then restart Hermes']) })
@@ -897,16 +1219,23 @@ function StatusGroup() {
   const chips = []
   // API-key rows (e.g. env:ANTHROPIC_API_KEY) never have plan windows: no chip, but they still
   // count for the default / fallback order above.
-  const shown = acc => acc.enabled && !acc.duplicate && !acc.api_key
-  if (data.nous) {
-    const chip = nousChip(data.nous, options)
+  if (usageMsg) for (const v of Object.values(views)) for (const a of v?.accounts || []) if (a.state === 'unknown') a.usage_error = usageMsg
+  const panel = { views, mode, updatedAt: dataUpdatedAt ? msToIso(dataUpdatedAt) : null }
+  // On a Nous chat the chat chip IS the Nous chip.
+  if (data.nous && !(layout === 'chat' && route.slug === 'nous')) {
+    const chip = nousChip(data.nous, options, mode)
     if (chip) chips.push(chip)
   }
-  for (const key of POOL_SECTIONS) {
+  if (layout === 'chat') chips.push(jsx(PanelChip, { key: 'chat', model: chatChipModel(route, { views, data, options, mode }), panel }))
+  for (const key of layout === 'chat' ? [] : POOL_SECTIONS) {
     const view = views[key]
     if (!view) continue
-    if (!view.ok) chips.push(jsx(Chip, { key: `${key}-err`, tone: 'bad', text: `${FAMILY[key].split(' /')[0]} !`, tip: tipLines([FAMILY[key], view.error]) }))
-    chips.push(...view.accounts.filter(shown).map(a => accountChip(usageMsg && a.state === 'unknown' ? { ...a, usage_error: usageMsg } : a, FAMILY[key], SLUG[key])))
+    if (layout === 'provider') {
+      if (!view.ok || view.accounts.some(isShown)) chips.push(jsx(PanelChip, { key, model: providerChipModel(view, key, mode), panel }))
+      continue
+    }
+    if (!view.ok) chips.push(jsx(Chip, { key: `${key}-err`, tone: 'bad', text: `${shortFamily(key)} !`, tip: tipLines([FAMILY[key], view.error]) }))
+    chips.push(...view.accounts.filter(isShown).map(a => accountChip(a, FAMILY[key], SLUG[key], mode)))
   }
   if (data.api) chips.push(...(data.api.keys || []).map(apiChip))
   return jsx(Fragment, { children: chips })
@@ -1032,6 +1361,34 @@ const CSS = `
   .pu-two,.pu-row{grid-template-columns:minmax(0,1fr)}
   .pu-row-meta{text-align:left;white-space:normal}
 }
+.pu-pop{width:min(400px,calc(100vw - 24px));padding:0;font-size:12px;color:var(--ui-text-primary)}
+.pu-pop-body{display:flex;flex-direction:column;max-height:min(70vh,560px)}
+.pu-pop-head{display:flex;align-items:center;gap:4px;padding:10px 10px 8px 14px;border-bottom:1px solid var(--ui-stroke-tertiary)}
+.pu-pop-head>div{flex:1;min-width:0}
+.pu-pop-list{overflow-y:auto;min-height:0;padding:2px 8px 8px}
+.pu-pop-sub{font-size:11px;color:var(--ui-text-tertiary);overflow-wrap:anywhere}
+.pu-pop-group{padding:10px 6px 3px;font-size:11px;font-weight:600;color:var(--ui-text-secondary)}
+.pu-pop-row{display:grid;grid-template-columns:22px minmax(0,1fr) minmax(0,190px);gap:8px;align-items:center;padding:6px;border-radius:8px}
+.pu-pop-nostar{grid-template-columns:minmax(0,1fr) minmax(0,190px)}
+.pu-pop-use{background:color-mix(in srgb,var(--ui-accent) 12%,transparent)}
+.pu-pop-who{min-width:0}
+.pu-pop-name{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pu-pop-wins{display:grid;grid-template-columns:repeat(auto-fit,minmax(80px,1fr));gap:8px}
+.pu-pop-win{position:relative;min-width:0;font-variant-numeric:tabular-nums}
+.pu-pop-bar{height:4px;margin:3px 0 2px;border-radius:3px;overflow:hidden;background:color-mix(in srgb,var(--ui-base) 12%,transparent)}
+.pu-pop-bar i{display:block;height:100%;border-radius:3px}
+.pu-pop-mark{position:relative;width:2px;height:10px;margin:-9px 0 -1px -1px;border-radius:1px;background:var(--ui-text-primary)}
+.pu-pop-late{color:var(--ui-status-warning,var(--ui-yellow))}
+.pu-pop-good{background:var(--ui-green)}
+.pu-pop-warn{background:var(--ui-status-warning,var(--ui-yellow))}
+.pu-pop-bad{background:var(--ui-red)}
+.pu-pop-star,.pu-pop-act{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;padding:0;border:0;border-radius:6px;background:none;color:var(--ui-text-tertiary)}
+button.pu-pop-star,.pu-pop-act{cursor:pointer}
+button.pu-pop-star:hover,.pu-pop-act:hover{background:color-mix(in srgb,var(--ui-base) 8%,transparent);color:var(--ui-text-primary)}
+button.pu-pop-star:focus-visible,.pu-pop-act:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+button.pu-pop-star[aria-disabled=true]{cursor:default}
+button.pu-pop-star-on,button.pu-pop-star-on:hover{color:var(--ui-yellow)}
+.pu-pop-note{padding:8px 14px;border-top:1px solid var(--ui-stroke-tertiary);font-size:11.5px;color:var(--ui-text-secondary)}
 @media (prefers-reduced-motion:reduce){
   .pu-root,.pu-root *{animation:none!important;transition:none!important}
 }
@@ -1244,11 +1601,11 @@ const ORG_LABEL = 'organisation, month to date (UTC)'
 const NO_LIVE = 'No live plan data for this provider'
 const LIVE_OFF = 'Switched off in the settings below'
 
-function liveAccount(a, slug) {
+function liveAccount(a, slug, mode = 'used') {
   const ws = (a.windows || []).map(w => fixWindow(w, a.key))
   const acct = ws.filter(w => windowScope(w, slug) === 'account')
   const shown = acct.length ? acct : ws
-  const meta = shown.length ? shown.map(w => `${w.short || shortLabel(w.label)} ${winPct(w)}`).join(' · ')
+  const meta = shown.length ? shown.map(w => `${w.short || shortLabel(w.label)} ${winPct(w, mode)}`).join(' · ') + modeTail(mode)
     : a.state === 'limited' ? (a.paused ? 'paused by Hermes' : 'limit reached') : a.state === 'unavailable' ? 'signed out' : 'no usage data yet'
   return `${a.name}: ${meta}`
 }
@@ -1265,14 +1622,14 @@ function liveGroups(slug, { status, options, config } = {}) {
       if (!g.off) g.items = (status?.api?.keys || []).filter(k => k.provider === slug)
         .map(k => `${k.name}: ${k.loading ? 'loading…' : k.ok ? money(k.month_to_date_usd) : k.error || 'unavailable'}`)
     } else if (sec === 'nous') {
-      const m = g.off || !status?.nous ? null : nousChipModel(status.nous, options)
+      const m = g.off || !status?.nous ? null : nousChipModel(status.nous, options, numbersMode(status))
       g.label = m ? m.lines[0] : ''
       if (m) g.items = [m.text.replace(/^Nous\s*/, '') || '—']
       else if (!g.off && status?.nous) g.items = ['not signed in to Nous']
     } else if (!g.off) {
       const v = sectionView(status, options, sec)
       if (v && !v.ok) g.items = [v.error || 'unavailable']
-      else if (v) g.items = v.accounts.filter(a => a.enabled && !a.duplicate && !a.api_key).map(a => liveAccount(a, SLUG[sec]))
+      else if (v) g.items = v.accounts.filter(isShown).map(a => liveAccount(a, SLUG[sec], numbersMode(status)))
     }
     out.push(g)
   }
@@ -1354,7 +1711,7 @@ function UsageSection({ config }) {
   const q = useQuery({ queryKey: key, queryFn: () => _rest('/usage', { timeoutMs: 30_000 }), staleTime: 300_000, refetchOnWindowFocus: false })
   // The chips' own cache entries (no fetch from here): live gauges for the Provider view.
   const { data: status } = useQuery({ queryKey: scoped(STATUS_KEY, profile), queryFn: () => _rest('/status'), enabled: false })
-  const { data: options } = useQuery({ queryKey: scoped(USAGE_KEY, profile), queryFn: () => host.request('model.options', {}), enabled: false })
+  const { data: options } = useQuery({ queryKey: scoped(USAGE_KEY, profile), queryFn: () => fetchOptions(profile), enabled: false })
   const [view, setView] = useState('profile')
   const [picks, setPicks] = useState({})
   const [busy, setBusy] = useState(false)
@@ -1580,7 +1937,7 @@ function SettingsPage() {
   const alertsResp = alertsQ.error ? null : alertsQ.data
   // The chips' own cache entries (no fetch from here): does Nous report usage windows or credits?
   const { data: chipStatus } = useQuery({ queryKey: scoped(STATUS_KEY, profile), queryFn: () => _rest('/status'), enabled: false })
-  const { data: chipOpts } = useQuery({ queryKey: scoped(USAGE_KEY, profile), queryFn: () => host.request('model.options', {}), enabled: false })
+  const { data: chipOpts } = useQuery({ queryKey: scoped(USAGE_KEY, profile), queryFn: () => fetchOptions(profile), enabled: false })
   const alertSaved = resp => { try { queryClient.setQueryData(alertsKey, resp) } catch { queryClient.invalidateQueries({ queryKey: ALERTS_KEY }) } }
   const alertEl = (key, kind, name) => alertModel(alertsResp, key, kind).hidden ? null
     : jsx(AlertControl, { key: `alert-${key}`, alertKey: key, kind, name, resp: alertsResp, onSaved: alertSaved })
@@ -1612,21 +1969,9 @@ function SettingsPage() {
 
   async function makeDefault(acc) {
     setBusyDefault(acc.key)
-    try {
-      const res = await _rest('/default', { method: 'POST', body: { key: acc.key } })
-      await queryClient.invalidateQueries({ queryKey: CONFIG_KEY })
-      await queryClient.invalidateQueries({ queryKey: STATUS_KEY })
-      if (!res || !res.ok) {
-        // ok:false with a note = Hermes kept another account first (its own ordering rules).
-        host.notify({ kind: res?.note ? 'warning' : 'error', message: res?.note || res?.error || 'Could not set default' })
-        return
-      }
-      host.notify({ kind: res.note ? 'warning' : 'success', message: res.note || `${draft.names[acc.key] || acc.name} is now the default ${FAMILY[acc.section]} account` })
-    } catch (e) {
-      host.notify({ kind: 'error', message: `${e?.message || e}` })
-    } finally {
-      setBusyDefault(null)
-    }
+    const { kind, message } = await setDefaultAccount(acc, draft.names[acc.key] || acc.name, FAMILY[acc.section])
+    host.notify({ kind, message })
+    setBusyDefault(null)
   }
 
   function accountRows(section) {
@@ -1669,6 +2014,14 @@ function SettingsPage() {
     }))
   }
 
+  function pickTile(key, title, desc, choices) {
+    if (!(key in (data?.config || {}))) return null  // an older backend (gateway not restarted) would drop it on save
+    const value = draft[key] || choices[0][0]
+    return jsx(Tile, { key, title, desc, children: jsx('div', { className: 'pu-chips pu-chips-wrap', role: 'group', 'aria-label': title,
+      children: choices.map(([v, label]) => jsx('button', { type: 'button', className: 'pu-chip', 'aria-pressed': value === v,
+        onClick: () => set(d => { d[key] = v }), children: label }, v)) }) })
+  }
+
   function section(id, children) {
     const meta = SECTION_META[id]
     const on = !!draft.sections[id]
@@ -1698,6 +2051,10 @@ function SettingsPage() {
       jsx('h2', { className: 'pu-h2', children: 'Status bar' }),
       jsx('p', { className: 'pu-intro', children: 'Choose what shows in the status bar. These settings are shared by every Hermes profile; no secrets are stored here.' }),
       jsxs('div', { className: 'pu-tiles', children: [
+        pickTile('layout', 'Layout', 'How many chips show. In the two compact layouts, a click opens every account with its reset times and the default star.',
+          [['all', 'All accounts'], ['provider', 'One per provider'], ['chat', 'Current chat']]),
+        pickTile('numbers', 'Numbers', 'Show how much of each limit is used, or how much remains. Colours, warnings and phone alerts always go by the used figure.',
+          [['used', 'Used'], ['remaining', 'Remaining']]),
         section('nous', alertEl('nous', nousAlertKind(chipStatus, chipOpts, alertsResp), 'Nous Portal')),
         section('codex', accountRows('codex')),
         section('claude', accountRows('claude')),
@@ -1723,7 +2080,8 @@ function SettingsPage() {
 export const _test = {
   warnMark, alreadyWarned, fallbackWarnings, joinUsage, currentProfile, scoped, openSettings, shortLabel, nousWindows,
   nousChipModel, fixWindow, poolOrder, sectionView, windowScope, isLimited, fmtPct, fmtWhen, msToIso, anyLoading, pollMs,
-  rowsWaiting, limitText, fmtRetry, guardClaudeWindow, guardClaudeRow, winPct, SUSPECT_NOTE, _claudeLast,
+  pace, paceMark, rowsWaiting, limitText, fmtRetry, accountModel, providerForModel, chatRoute, hearChat, heardFor, _heard, _monthlyResets, loadMonthly, fetchOptions, setStorage: s => { _storage = s }, CHAT_EVENTS, fmtReset, providerChipModel, chatChipModel, panelModel,
+  setDefaultAccount, numbersMode, liveAccount, StatusGroup, AccountsPanel, SettingsPage, setRest: r => { _rest = r }, guardClaudeWindow, guardClaudeRow, winPct, SUSPECT_NOTE, _claudeLast,
   ALERTS_KEY, ALERT_FIELD, PAIR_HINT, anyAlertOn, alertKindFor, nousAlertKind, validateAlertValue, alertModel, alertWindowLabel,
   alertSwitchAction, alertFieldAction,
   alertWindows, alertRows, evaluateAlerts, saveAlert, rearmAlert, REARM_TIP,
@@ -1739,8 +2097,10 @@ export default {
   register(ctx) {
     _rest = ctx.rest
     _storage = ctx.storage
+    loadMonthly()
     const removeStyles = injectStyles()
     if (typeof ctx.onDispose === 'function') ctx.onDispose(removeStyles)
+    if (typeof ctx.onEvent === 'function') for (const type of CHAT_EVENTS) ctx.onEvent(type, e => { if (_hearing) hearChat(e) })
     ctx.register({ id: 'chips', area: STATUSBAR_AREAS.right, order: 48, render: () => jsx(StatusGroup, {}) })
     // Preferences: one entry under Settings -> Plugins (the SDK's home for plugin settings).
     const page = { id: 'settings', title: 'Plan Usage', icon: 'pulse', render: () => jsx(SettingsPage, {}) }

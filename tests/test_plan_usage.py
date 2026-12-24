@@ -28,7 +28,7 @@ def test_config_defaults(api):
     cfg = api.load_config()  # nothing on disk yet
     assert cfg == {"sections": {"nous": True, "codex": True, "claude": True, "claude_code": True, "api": True},
                    "names": {}, "key_names": {}, "disabled": [], "poll_seconds": 120,
-                   "warn_near_limit": False}
+                   "warn_near_limit": False, "numbers": "used", "layout": "all"}
     assert api.normalize_config("garbage") == cfg
     assert api.normalize_config(None) == cfg
 
@@ -54,6 +54,19 @@ def test_normalize_config_validation(api):
     assert api.normalize_config({"warn_near_limit": True})["warn_near_limit"] is True
     assert api.normalize_config({"warn_near_limit": "yes"})["warn_near_limit"] is False  # only a real true opts in
     assert api.normalize_config({"names": {"anthropic:a": "x" * 99}})["names"]["anthropic:a"] == "x" * 40
+
+
+def test_display_choices_accept_only_known_values(api, monkeypatch):
+    assert {k: api.normalize_config({"numbers": "remaining", "layout": "chat"})[k] for k in api.CHOICES} == {"numbers": "remaining", "layout": "chat"}
+    for bad in ("left", "", None, 1, ["chat"], {"a": 1}):
+        cfg = api.normalize_config({"numbers": bad, "layout": bad})
+        assert (cfg["numbers"], cfg["layout"]) == ("used", "all")
+    monkeypatch.setattr(api, "pool_accounts", lambda *a, **k: {"ok": True, "accounts": []})
+    monkeypatch.setattr(api, "_nous_state", lambda force: {"ok": True})
+    monkeypatch.setattr(api, "_api_state", lambda cfg, force: {"ok": True, "keys": []})
+    api.save_config({"numbers": "remaining", "layout": "provider"})
+    status = api.build_status()
+    assert (status["numbers"], status["layout"]) == ("remaining", "provider")
 
 
 def test_save_and_load_roundtrip_in_plugin_storage(api, tmp_path):

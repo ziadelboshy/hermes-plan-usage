@@ -90,9 +90,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "disabled": [],         # account keys and Admin-key names switched off
     "poll_seconds": 120,
     "warn_near_limit": False,  # pop up a warning when the default account passes 90% (off: chips show it)
+    "numbers": "used",        # what every percentage shows: used | remaining (display only)
+    "layout": "all",          # status bar: all accounts | one chip per provider | the open chat's account
 }
+CHOICES = {"numbers": ("used", "remaining"), "layout": ("all", "provider", "chat")}
 
-PLUGIN_VERSION = "0.6.3"
+PLUGIN_VERSION = "1.0.0"
 NOUS_TTL_S = 300
 API_TTL_S = 1800
 FAIL_TTL_S = 120  # a failed fetch retries soon instead of pinning the error for a full TTL
@@ -169,6 +172,9 @@ def normalize_config(raw: Any) -> dict:
     except (TypeError, ValueError):
         cfg["poll_seconds"] = 120
     cfg["warn_near_limit"] = raw.get("warn_near_limit") is True
+    for key, allowed in CHOICES.items():
+        if isinstance(raw.get(key), str) and raw[key] in allowed:
+            cfg[key] = raw[key]
     return cfg
 
 
@@ -658,6 +664,7 @@ def build_status(force: bool = False) -> dict:
     disabled = set(cfg["disabled"])
     out: dict[str, Any] = {"sections": cfg["sections"], "poll_seconds": cfg["poll_seconds"],
                            "warn_near_limit": cfg["warn_near_limit"],
+                           "numbers": cfg["numbers"], "layout": cfg["layout"],
                            "generated_at": datetime.now(timezone.utc).isoformat()}
     for section, provider in POOL_PROVIDERS.items():
         if cfg["sections"][section]:

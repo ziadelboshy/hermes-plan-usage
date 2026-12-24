@@ -92,7 +92,7 @@ test('register(): same areas as before, stylesheet removed through ctx.onDispose
   mod.default.register(ctx)
   assert.deepEqual(ctx.regs.map(r => [r.id, r.area]), [['chips', 'right'], ['open-settings', 'palette'], ['refresh', 'palette']])
   assert.deepEqual(ctx.pages.map(p => [p.id, p.title, p.icon]), [['settings', 'Plan Usage', 'pulse']])
-  assert.deepEqual(ctx.events.map(e => e[0]), ['plugin.plan-usage.settings.changed'])
+  assert.deepEqual(ctx.events.map(e => e[0]), [...t.CHAT_EVENTS, 'plugin.plan-usage.settings.changed'])
   assert.equal(ctx.disposers.length, 1)
   assert.equal(typeof ctx.disposers[0], 'function')
   const old = fakeCtx({ settingsPage: false })
@@ -106,7 +106,7 @@ test('settings.changed does not invalidate the usage trends query', async () => 
   const keys = []
   const orig = sdk.queryClient.invalidateQueries
   sdk.queryClient.invalidateQueries = async ({ queryKey }) => { keys.push(queryKey[0]) }
-  try { ctx.events[0][1]() } finally { sdk.queryClient.invalidateQueries = orig }
+  try { ctx.events.find(e => e[0] === 'plugin.plan-usage.settings.changed')[1]() } finally { sdk.queryClient.invalidateQueries = orig }
   assert.deepEqual(keys, ['plan-usage-status', 'plan-usage-config'])
   assert.ok(!keys.includes(t.USAGE_TRENDS_KEY[0]))
   assert.deepEqual(t.USAGE_TRENDS_KEY, ['plan-usage-trends'])

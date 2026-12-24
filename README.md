@@ -12,7 +12,11 @@ Portal plan limits (or credits on older plans), and month-to-date API spend, in 
 | **Claude Code**, one per login | the `claude-subscription-directsdk-experimental` provider plugin: each pooled login, or with no pool the one login its `claude_config_dir` setting selects (for example a Team seat) | 5-hour session and weekly % used, reset times |
 | **API spend**, one per key | an optional Anthropic and/or OpenAI **Admin** key | month-to-date spend (the month in UTC; daily data, can lag a few hours) |
 
-Hover a chip for details; click it to refresh (at most once every 30 seconds; the backend enforces
+<img src="docs/account-popover.png" alt="Account list opened from the Current chat chip: limits, reset times, pace and the default star per account" width="440">
+
+*The account list in the Current chat layout. Account names are examples.*
+
+Hover a chip for details; in the default layout, click it to refresh (at most once every 30 seconds; the backend enforces
 the same floor). Pool entries that are plain API keys (for example `ANTHROPIC_API_KEY` picked up
 from the environment) have no plan windows, so they get no chip, but they still count when Plan
 Usage works out the default and the fallback.
@@ -52,6 +56,19 @@ so does the command palette's "Plan Usage: settings". The status bar belongs to 
 profile, so the page is saved once for every Hermes profile (in the root Hermes home); the star
 (default account) still reorders the active profile's credential pool:
 
+- **Layout**: *All accounts* (default, one chip each), *One per provider* (the account Hermes uses first
+  right now), or *Current chat* (the account the focused chat uses; it changes as you switch chats). In
+  the two compact layouts a click opens a list of every account with its limits, reset times and the
+  default star, and has its own refresh button. Nous and API spend keep their own chips.
+- **Numbers**: *Used* (default) or *Remaining*, on the chips, tooltips, account list and live plan data.
+  Colours, warnings, push alerts and `/plan-usage` always go by the used figure.
+
+  <img src="docs/settings-layout-numbers.png" alt="Layout and Numbers on the Plan Usage settings page" width="536">
+- **Pace**: the account list and the tooltips say whether each Claude and ChatGPT limit should last until
+  its reset: *~23% spare at reset*, *Just enough until reset* or *Runs out in ~11h*. The thin line on a bar
+  marks where even use would be by now. It assumes you keep the average pace since the window started, so
+  quiet days or a burst of work change it. It shows once 15% of the window has passed and never affects
+  warnings or alerts.
 - Switch each section (Nous, ChatGPT / Codex, Claude, API spend) on or off.
 - Switch each account and each Admin key on or off, and give it a display name ("Work", "Personal").
   Without one, an account shows Hermes's pool label: the one you chose
@@ -191,6 +208,10 @@ and logs a warning instead of starting over, so already-sent alerts are not sent
   (2 minutes after a failure).
   Usage-window gauges come from `model.options` (`plan_usage`), like the other plan windows.
   Hermes calls your Nous Portal (`portal.nousresearch.com` by default) with its own sign-in.
+- Only with the *Current chat* layout, the desktop half also asks the gateway's `session.info` about the
+  focused chat (its session id) when you switch chats, change its model, finish a turn, and once per poll. It
+  keeps only the provider's name. It also listens to Hermes's own chat events (model changed, session info,
+  turn finished) and remembers the provider of up to 200 chats, in memory only.
 - Usage windows: the desktop half calls the gateway's `model.options` RPC once per poll, the same
   call the model picker makes. It returns Hermes's cached per-account usage. Hermes may refresh that
   cache in the background from the Anthropic and ChatGPT usage endpoints, as it does when you open
@@ -235,13 +256,14 @@ and logs a warning instead of starting over, so already-sent alerts are not sent
 **What it writes**
 
 - `<root HERMES_HOME>/plugin-data/plan-usage/settings.json`: section and account switches, display
-  names, poll interval, the almost-out warning switch. One file shared by every profile (resolved
+  names, poll interval, layout, numbers, the almost-out warning switch. One file shared by every profile (resolved
   with the public `hermes_constants.get_default_hermes_root`). No secrets.
 - `<root HERMES_HOME>/plugin-data/plan-usage/alerts.json`: the push-alert switch and value per
   account key. `alerts-ledger.json`: the last readings (kept 7 days: account keys and names, window
   labels, percentages, balances, spend and times) and which alerts were sent, per profile.
   `alerts.lock`: a lock file so two Hermes processes never write them at once. No secrets.
-- Desktop plugin storage (`hermes.plugin.plan-usage.*`): the ids of warnings already shown.
+- Desktop plugin storage (`hermes.plugin.plan-usage.*`): the ids of warnings already shown,
+  and the reset times of 30-day windows by account key, so they keep their name after a restart.
 - Only when you click the star: the credential-pool order, through Hermes's
   `CredentialPool.move_entry` (Hermes writes the order to the auth store that owns the accounts).
   In a named profile that borrows the root profile's accounts (it has none of its own), the star
@@ -302,10 +324,19 @@ ids, titles or error text.
   when a window is at 100%; otherwise it says *Paused by Hermes · retry in ~59m (quota limit not
   confirmed)*. If the provider did report a limit but no usage figures are loaded, it still says
   "not confirmed".
+- **Current chat, with several accounts on one provider:** Hermes tells plugins which provider a chat
+  uses, not which account. With the default `fill_first` strategy the chip shows the first usable account
+  in Hermes's order, which is normally where the next message starts (Hermes can also skip an account for
+  one model only, which it does not report here). With any other strategy it shows the provider and the
+  number of accounts instead of naming one. A new chat whose model several providers offer shows *Plan
+  usage* until its first message.
+- For Claude, Hermes may report usage only for the account in use; the others then read *No usage data
+  yet*.
 - Push alerts see use outside Hermes (claude.ai, the Claude Code CLI) only at the next reading.
   Admin-key spend lags a few hours. Pooled accounts alert only while the desktop status bar polls, and
   desktop-triggered alerts send only for the profile the gateway was launched with.
-- Update every installed copy (one per profile) together: all profiles share one alerts ledger.
+- Update every installed copy (one per profile) together: all profiles share one alerts ledger and one
+  settings file, and a copy older than 1.0.0 drops the *Layout* and *Numbers* choices when it saves.
 - Hermes reports usage per account, not per credential, and labels each account with its pool
   label. Plan Usage matches the two by label in pool order, so several credentials of one ChatGPT
   account show as one chip, and two different accounts with the same label show in pool order.
@@ -337,7 +368,7 @@ are faked) and need only `pytest` (plus Node 20.6+ for the JS tests):
 
 ```bash
 python -m pytest -q
-node --import ./tests/js/register.mjs --test tests/js/warnings.test.mjs tests/js/profile.test.mjs tests/js/nous.test.mjs tests/js/chips.test.mjs tests/js/usage.test.mjs tests/js/styles.test.mjs tests/js/alerts.test.mjs   # Node 20.6+
+node --import ./tests/js/register.mjs --test tests/js/warnings.test.mjs tests/js/profile.test.mjs tests/js/nous.test.mjs tests/js/chips.test.mjs tests/js/compact.test.mjs tests/js/usage.test.mjs tests/js/styles.test.mjs tests/js/alerts.test.mjs   # Node 20.6+
 ```
 
 They also pass with a Hermes checkout on `PYTHONPATH`; set `HERMES_CORE_PATH` to a Hermes checkout to
